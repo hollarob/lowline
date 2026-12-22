@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 /// Longest wait for lanes to fade out: far more than two of the largest blocks.
 const FADE_PATIENCE: Duration = Duration::from_millis(300);
 const WATCHDOG: Duration = Duration::from_secs(5);
+/// A plugin gets this long with the event loop before it processes audio. SoundID Reference finishes
+/// loading there and holds up its own processing meanwhile: without the pause, every start of the menu
+/// bar program had a gap of 1.4 to 1.8 ms.
+const SETTLE: Duration = Duration::from_millis(300);
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 
 /// A lane and the place in its chain.
@@ -40,6 +44,7 @@ struct Plugin {
     ticket: u64,
     loading: Loading,
     bypass: Arc<AtomicBool>,
+    loaded: Instant,
     /// The settings on disk, while the user may be changing them in the window, and after that until
     /// they are written.
     saved: Option<Vec<u8>>,
@@ -525,7 +530,8 @@ impl Engine {
             let bypass =
                 self.config.lane(&key.0).and_then(|l| l.plugins.get(key.1)).is_some_and(|p| p.bypass);
             let bypass = Arc::new(AtomicBool::new(bypass));
-            let plugin = Plugin { id, ticket, loading: Loading::Pending, bypass, saved: None };
+            let plugin =
+                Plugin { id, ticket, loading: Loading::Pending, bypass, loaded: Instant::now(), saved: None };
             self.plugins.insert(key.clone(), plugin);
             // The usual plugins answer before `open` returns, others on another thread.
             let answer = Arc::new(std::sync::Mutex::new((None, true)));
@@ -555,8 +561,9 @@ impl Engine {
                 self.plugin_loaded(key, ticket, result);
             }
         }
+        let settled = self.plugins.get(key).is_some_and(|p| p.loaded.elapsed() >= SETTLE);
         match self.plugins.get(key).map(|p| &p.loading) {
-            Some(Loading::Ready { .. }) => Ok(()),
+            Some(Loading::Ready { .. }) if settled => Ok(()),
             Some(Loading::Failed(reason)) => Err(reason.clone()),
             _ => Err(Reason::PluginLoading),
         }
@@ -593,6 +600,8 @@ impl Engine {
             Ok(instance) => Loading::Ready { editor: None, instance },
             Err(reason) => Loading::Failed(reason),
         };
+        plugin.loaded = Instant::now();
+        events::on_main_after(SETTLE, || app::with(App::reconcile));
     }
 
     pub fn open_editor(&mut self, key: &SlotKey) {
@@ -799,7 +808,7 @@ impl Engine {
             let stats = device.stream.stats();
             text += &format!(
                 "device {}: {} Hz, {} frames; {} blocks, load average {:.2} %, highest {:.1} %; \
-                 overloads {}, unexpected buffers {}\n",
+                 overloads {}, late {}, unexpected buffers {}\n",
                 device.spec.uid,
                 device.spec.rate,
                 device.spec.buffer,
@@ -807,6 +816,7 @@ impl Engine {
                 stats.load.average() * 100.0,
                 stats.load.max() * 100.0,
                 stats.overloads.load(Relaxed),
+                stats.late.load(Relaxed),
                 stats.bad_layout.load(Relaxed),
             );
         }

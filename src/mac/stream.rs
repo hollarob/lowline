@@ -303,7 +303,7 @@ impl Run {
         let load = begin.elapsed().as_secs_f64() * self.rate / frames.max(1) as f64;
         stats.load.add(load as f32);
         if load > 1.0 {
-            stats.overloads.fetch_add(1, Relaxed);
+            stats.late.fetch_add(1, Relaxed);
         }
         stats.blocks.fetch_add(1, Relaxed);
     }

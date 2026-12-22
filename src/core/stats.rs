@@ -33,8 +33,10 @@ impl Load {
 #[derive(Default)]
 pub struct DeviceStats {
     pub blocks: AtomicU64,
-    /// Reported by the HAL, or a callback that took longer than its block.
+    /// Reported by the HAL.
     pub overloads: AtomicU64,
+    /// Callbacks that took longer than their block. The HAL reports most of them as well.
+    pub late: AtomicU64,
     /// Blocks dropped because the buffers did not look as expected.
     pub bad_layout: AtomicU64,
     pub load: Load,
@@ -42,11 +44,12 @@ pub struct DeviceStats {
 
 impl DeviceStats {
     pub fn faults(&self) -> u64 {
-        self.overloads.load(Relaxed) + self.bad_layout.load(Relaxed)
+        self.overloads.load(Relaxed).max(self.late.load(Relaxed)) + self.bad_layout.load(Relaxed)
     }
 
     pub fn reset(&self) {
         self.overloads.store(0, Relaxed);
+        self.late.store(0, Relaxed);
         self.bad_layout.store(0, Relaxed);
         self.load.reset();
     }
@@ -70,5 +73,21 @@ impl LaneStats {
         self.overruns.store(0, Relaxed);
         self.plugin_errors.store(0, Relaxed);
         self.load.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dropout_that_two_sides_report_counts_once() {
+        let stats = DeviceStats::default();
+        stats.overloads.store(3, Relaxed);
+        stats.late.store(2, Relaxed);
+        assert_eq!(stats.faults(), 3);
+        stats.reset();
+        stats.late.store(1, Relaxed);
+        assert_eq!(stats.faults(), 1);
     }
 }

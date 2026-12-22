@@ -281,6 +281,7 @@ fn script() -> Vec<Step> {
     s.until("the first lane runs", || line("First").contains(" ms"));
     s.once("the second one is off", || assert_eq!(line("Second"), "Second | Off"));
     s.wait(3.0);
+    s.once("the start had no dropouts", || assert_eq!(line("No Dropouts"), "No Dropouts"));
     s.once("the menu", || println!("{}", text()));
     s.menu_picture("menu-running");
 
