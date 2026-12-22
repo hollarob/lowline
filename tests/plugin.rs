@@ -243,8 +243,9 @@ fn bypass_is_exact_and_smooth() {
 
 /// The measured filter sounds the same as the plugin, in all its phase modes and at every rate.
 fn its_filter_replaces_it() {
-    let (id, state) = saved();
-    // The number of the phase mode stands in the state as text: zero latency, linear phase, mixed.
+    // As the plugin gives it, because the file may be packed.
+    let (id, state) = (saved().0, load().state().unwrap());
+    // The number of the phase mode stands in there as text: zero latency, linear phase, mixed.
     let name = b"filterType&quot;:";
     let place = state.windows(name.len()).position(|w| w == name).expect("no phase mode") + name.len();
     for mode in *b"234" {

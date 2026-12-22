@@ -129,7 +129,21 @@ listeners and settings begin anew. That is tested with simulated devices only. L
 - A view keeps its plugin alive, so a plugin is never freed before its view, also when a lane is switched off while the
   window is on its way.
 - Output of a plugin that is not finite (NaN, infinity) counts as a plugin error, and the block is silent.
-- SoundID Reference spreads its work over four threads of its own. With 16 frames that is 8.5 to 9 % of a performance core
+- SoundID Reference is nothing but a filter (measured: the difference to the copy below is -140 dB in the mode without
+  delay, -132 dB with linear or mixed phase, also for sound far above full level). So Lowline measures its filter
+  and plays that instead (`measure.rs`, `filter.rs`, `freeze.rs`):
+  - The filter is measured with clicks by two more copies of the plugin on a thread of its own, while the plugin plays.
+    Both must agree within -80 dB, with quiet and with loud noise, because a copy may have read its settings wrongly. After three
+    failures the plugin runs itself, and the menu says so.
+  - The filter lies next to the settings (`<lane>-<slot>.filter`) and counts only for the same settings, version of the
+    plugin and sample rate. Then a lane starts without loading the plugin. If the plugin is not installed, the
+    lane is silent all the same.
+  - For its window the plugin is loaded and plays itself, so that changes are heard at once. After it closes, the
+    filter is measured again if anything has changed.
+  - The change between both happens inside the running lane (`swap.rs`): the new one listens until it has filled up, then
+    5 ms of crossfade. Largest difference in a simulation: -116 dBFS.
+  - The first 512 samples of the filter are computed directly, the rest in parts of 512 with the FFT, so nothing is delayed.
+- When it runs itself, SoundID Reference spreads its work over four threads of its own. With 16 frames that is 8.5 to 9 % of a performance core
   (measured on an M3 Pro). When the Mac is idle, macOS moves the same work to the slower efficiency cores, and the
   activity monitor shows 25 to 28 %, for the same number of instructions.
 - A plugin whose content does not follow the size of its view gets a window of a fixed size.
