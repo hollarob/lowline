@@ -95,12 +95,12 @@ fn a_missing_device_is_waited_for() {
     let mut world = World::default();
     let (plan, changes) = world.reconcile(CONFIG, &[extra_device(9)]);
     assert!(changes.is_empty(), "nothing is opened");
-    assert_eq!(*wanted(&plan, "A"), Wanted::Waiting("Interface is missing".into()));
+    assert_eq!(*wanted(&plan, "A"), Wanted::Waiting(Reason::NotConnected("Interface".into())));
 
     let (plan, _) = world.reconcile(CONFIG, &[main_device(1)]);
     assert_eq!(world.running(), ["A", "B"]);
     let Wanted::Run(spec, missing) = wanted(&plan, "A") else { panic!() };
-    assert_eq!(*missing, ["Speakers is missing"]);
+    assert_eq!(*missing, [Reason::NotConnected("Speakers".into())]);
     assert!(spec.remote_outputs.is_empty() && spec.local_outputs.len() == 2);
 
     // The second output device appears: only the lane that uses it changes.
@@ -151,7 +151,7 @@ fn changed_settings_rebuild_the_lanes() {
     // Channels that no longer exist.
     let small = DeviceInfo { outputs: 4, ..main_device(1) };
     let (plan, _) = world.reconcile(CONFIG, &[small, extra_device(9)]);
-    assert_eq!(*wanted(&plan, "B"), Wanted::Waiting("Interface has no output 5".into()));
+    assert_eq!(*wanted(&plan, "B"), Wanted::Waiting(Reason::NoOutput("Interface".into(), 5)));
     assert_eq!(world.running(), ["A"]);
 }
 
@@ -195,7 +195,9 @@ fn devices_are_found_by_uid_then_by_unique_name() {
     assert_eq!(find(main, std::slice::from_ref(&moved)).unwrap().object, 1);
     assert_eq!(find(main, &[moved.clone(), main_device(2)]).unwrap().object, 2);
     let twin = device(3, "third-uid", "Interface");
-    assert!(find(main, &[moved, twin]).is_none(), "ambiguous");
+    let twins = [moved, twin];
+    assert!(find(main, &twins).is_none(), "ambiguous");
+    assert_eq!(resolve(main, &twins), Err(Reason::SameName("Interface".into())));
 }
 
 #[test]
@@ -203,7 +205,8 @@ fn an_unusable_device_and_a_crash_pause() {
     let config = Config::parse(CONFIG).unwrap();
     let broken = DeviceInfo { problem: Some("no float format".into()), ..main_device(1) };
     let result = plan(&config, &[broken], false, |_, _| Ok(()));
-    assert_eq!(*wanted(&result, "A"), Wanted::Waiting("Interface: no float format".into()));
+    let reason = Reason::Unusable("Interface".into(), "no float format".into());
+    assert_eq!(*wanted(&result, "A"), Wanted::Waiting(reason));
     let result = plan(&config, &[main_device(1)], true, |_, _| Ok(()));
     assert_eq!(*wanted(&result, "A"), Wanted::Off);
     assert!(result.devices.is_empty());

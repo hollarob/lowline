@@ -85,13 +85,57 @@ impl LaneSpec {
     }
 }
 
+/// Why a lane does not run, or why one of its outputs is skipped. The words are in `menu.rs`.
+/// The last text of a failure is its technical cause.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reason {
+    NotConnected(String),
+    /// More than one device has the name, and none has the UID.
+    SameName(String),
+    /// The device is there, but something is wrong with it.
+    Unusable(String, String),
+    /// A device and a channel, from 1.
+    NoInput(String, usize),
+    NoOutput(String, usize),
+    Starting,
+    DeviceFailed(String, String),
+    /// macOS has not asked the user yet, or has got no answer.
+    AccessOpen,
+    AccessDenied,
+    PluginLoading,
+    PluginMissing(PluginId),
+    PluginFailed(String, String),
+    /// It is loaded, but does not start with the lane's format.
+    PluginRefuses(String, String),
+    SettingsRejected {
+        plugin: String,
+        file: String,
+        detail: String,
+    },
+    /// Anything else, which should not happen.
+    Failed(String),
+}
+
+impl<T: Into<String>> From<T> for Reason {
+    fn from(detail: T) -> Self {
+        Self::Failed(detail.into())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wanted {
     Off,
-    /// The reason goes into the menu.
-    Waiting(String),
+    Waiting(Reason),
     /// With the outputs that are missing.
-    Run(LaneSpec, Vec<String>),
+    Run(LaneSpec, Vec<Reason>),
+}
+
+/// For the menu and the command line.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LaneState {
+    Off,
+    Waiting(Reason),
+    Running { milliseconds: f64, load: f32, faults: u64, missing: Vec<Reason> },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -111,13 +155,27 @@ pub fn find<'d>(wanted: &DeviceConfig, devices: &'d [DeviceInfo]) -> Option<&'d 
     })
 }
 
+/// The device if it can be used, else why not.
+pub fn resolve<'d>(wanted: &DeviceConfig, devices: &'d [DeviceInfo]) -> Result<&'d DeviceInfo, Reason> {
+    match find(wanted, devices) {
+        Some(DeviceInfo { name, problem: Some(problem), .. }) => {
+            Err(Reason::Unusable(name.clone(), problem.clone()))
+        }
+        Some(found) => Ok(found),
+        None if devices.iter().any(|d| wanted.name.as_ref() == Some(&d.name)) => {
+            Err(Reason::SameName(wanted.label().to_string()))
+        }
+        None => Err(Reason::NotConnected(wanted.label().to_string())),
+    }
+}
+
 /// `paused` keeps all lanes off without changing the configuration (after repeated crashes).
 /// `ready` has the last word on a lane that could run, for example until its plugins are loaded.
 pub fn plan(
     config: &Config,
     devices: &[DeviceInfo],
     paused: bool,
-    mut ready: impl FnMut(&str, &LaneSpec) -> Result<(), String>,
+    mut ready: impl FnMut(&str, &LaneSpec) -> Result<(), Reason>,
 ) -> Plan {
     let mut plan = Plan::default();
     for lane in &config.lanes {
@@ -175,15 +233,8 @@ fn lane_spec(
     lane: &LaneConfig,
     config: &Config,
     devices: &[DeviceInfo],
-) -> Result<(LaneSpec, Vec<String>), String> {
-    let resolve = |index: usize| -> Result<&DeviceInfo, String> {
-        let wanted = &config.devices[index];
-        let found = find(wanted, devices).ok_or_else(|| format!("{} is missing", wanted.label()))?;
-        match &found.problem {
-            Some(problem) => Err(format!("{}: {problem}", found.name)),
-            None => Ok(found),
-        }
-    };
+) -> Result<(LaneSpec, Vec<Reason>), Reason> {
+    let resolve = |index: usize| resolve(&config.devices[index], devices);
     let first = lane.outputs.first().ok_or("no outputs")?;
     let clock = resolve(first.to.device)?;
 
@@ -200,7 +251,7 @@ fn lane_spec(
     for (place, port) in lane.inputs.iter().enumerate() {
         let device = resolve(port.device)?;
         if port.channel >= device.inputs {
-            return Err(format!("{} has no input {}", device.name, port.channel + 1));
+            return Err(Reason::NoInput(device.name.clone(), port.channel + 1));
         }
         let tap = InputTap { lane: place, device: port.channel };
         if device.uid == clock.uid {
@@ -221,7 +272,7 @@ fn lane_spec(
             Ok(device) if output.to.channel < device.outputs => device,
             problem => {
                 let reason = match problem {
-                    Ok(device) => format!("{} has no output {}", device.name, output.to.channel + 1),
+                    Ok(device) => Reason::NoOutput(device.name.clone(), output.to.channel + 1),
                     Err(reason) => reason,
                 };
                 // Without its first output a lane has no clock.
