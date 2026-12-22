@@ -101,8 +101,11 @@ missing clock device or a missing input device is "waiting" and produces nothing
 skipped while the others go on. When the device is back, the lane starts again by itself. Nothing is shown except the
 state in the menu.
 
-A device that does not start is tried again after 1, 2, 4 ... 32 s. Every 5 s a watchdog looks whether the callbacks are
-still called. Lowline runs all the time, so it tells CoreAudio that the Mac may sleep although a device is running
+A device that does not start is tried again after 1, 2, 4 ... 32 s, with one try pending at most. A lane counts as running
+only when the callbacks of its devices have really run: CoreAudio can start a device and then never call back. Every 5 s
+a watchdog looks whether they are still called, and starts a device again if not. When the system's audio service has
+started again (`kAudioHardwarePropertyServiceRestarted`), it knows nothing of this program any more, so all devices,
+listeners and settings begin anew. That is tested with simulated devices only. Lowline runs all the time, so it tells CoreAudio that the Mac may sleep although a device is running
 (`kAudioHardwarePropertySleepingIsAllowed`).
 
 ## Plugins
@@ -123,6 +126,12 @@ still called. Lowline runs all the time, so it tells CoreAudio that the Mac may 
 - If a plugin is missing or fails, the lane is **silent**, not bypassed: the unprocessed signal can be much louder.
   "Bypass" is a deliberate action in the menu.
 - Lanes that are off have no plugins loaded.
+- A view keeps its plugin alive, so a plugin is never freed before its view, also when a lane is switched off while the
+  window is on its way.
+- Output of a plugin that is not finite (NaN, infinity) counts as a plugin error, and the block is silent.
+- SoundID Reference spreads its work over four threads of its own. With 16 frames that is 8.5 to 9 % of a performance core
+  (measured on an M3 Pro). When the Mac is idle, macOS moves the same work to the slower efficiency cores, and the
+  activity monitor shows 25 to 28 %, for the same number of instructions.
 - A plugin whose content does not follow the size of its view gets a window of a fixed size.
 - A plugin crash ends the process. launchd starts it again. After three crashes within two minutes the lanes start
   switched off, and the menu says so.
