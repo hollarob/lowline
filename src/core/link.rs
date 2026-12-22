@@ -309,7 +309,10 @@ impl Reader {
 
     /// Discards what is too old and begins at the target delay.
     fn start(&mut self, written: f64) -> bool {
-        let begin = (written - self.target() + self.half).ceil();
+        // A writer that is late or has stopped has written less than its clock says. Beginning there
+        // would fail within a few blocks and count as another underrun.
+        let expected = self.latest.map_or(0, |stamp| stamp.position) + self.writer.frames as u64;
+        let begin = (written.min(expected as f64) - self.target() + self.half).ceil();
         // What is older than a gap goes even if it is too early to begin: a full ring takes nothing new.
         if !self.discard(self.gap) || begin < self.popped as f64 || self.tail_left > 0 {
             return false; // The ring does not hold enough yet, or the last signal still decays.

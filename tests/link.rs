@@ -167,6 +167,8 @@ fn recovers_after_an_interruption() {
 /// One interruption, `from` and `to` in seconds.
 #[derive(Clone, Copy, Debug)]
 enum Fault {
+    /// The writer's device stops; what it would have captured is lost.
+    WriterStops(f64, f64),
     /// The writer's callbacks are held up and then all come at once; nothing is lost.
     WriterLate(f64, f64),
     /// The reader's device stops while the writer goes on.
@@ -177,8 +179,9 @@ struct Heard {
     /// Output time, level, and how long ago the sound was captured.
     samples: Vec<(f64, f32, f64)>,
     stats: Arc<LaneStats>,
-    /// Target delay at the end, in seconds.
+    /// Target delay and margin growth at the end, in seconds.
     target: f64,
+    grown: f64,
 }
 
 impl Heard {
@@ -205,6 +208,7 @@ fn interrupted(frames: (usize, usize), fault: Fault, seconds: f64, seed: u64) ->
     let sides = (Side { rate: RATE, frames: frames.0 }, Side { rate: RATE, frames: frames.1 });
     let (mut writer, mut reader) = link(2, sides.0, sides.1, MARGIN, stats.clone()).unwrap();
     let (mut writer_clock, mut reader_clock) = (ClockFilter::new(RATE), ClockFilter::new(RATE));
+    let before = reader.target();
     // The simulated clocks start at 100 s.
     let within = |time: f64, from: f64, to: f64| (100.0 + from..100.0 + to).contains(&time);
     let arrival = |writes: &mut Callbacks| {
@@ -221,13 +225,15 @@ fn interrupted(frames: (usize, usize), fault: Fault, seconds: f64, seed: u64) ->
         while write_at <= read_at {
             let captured = writes.due() - 2.0 * frames.0 as f64 / writes.actual - 100.0;
             let step = 1.0 / writes.actual;
-            assert_no_alloc(|| {
-                writer.write(writer_clock.tick(write_at, frames.0), frames.0, |channel, places| {
-                    for (i, x) in places.enumerate() {
-                        *x = if channel == 0 { 1.0 } else { (captured + i as f64 * step) as f32 };
-                    }
+            if !matches!(fault, Fault::WriterStops(from, to) if within(write_at, from, to)) {
+                assert_no_alloc(|| {
+                    writer.write(writer_clock.tick(write_at, frames.0), frames.0, |channel, places| {
+                        for (i, x) in places.enumerate() {
+                            *x = if channel == 0 { 1.0 } else { (captured + i as f64 * step) as f32 };
+                        }
+                    });
                 });
-            });
+            }
             write_at = arrival(&mut writes);
         }
         if !matches!(fault, Fault::ReaderStops(from, to) if within(read_at, from, to)) {
@@ -241,12 +247,31 @@ fn interrupted(frames: (usize, usize), fault: Fault, seconds: f64, seed: u64) ->
         }
         read_at = reads.next();
     }
-    let target = reader.target() / RATE;
-    Heard { samples, stats, target }
+    let (target, grown) = (reader.target() / RATE, (reader.target() - before) / RATE);
+    Heard { samples, stats, target, grown }
 }
 
 const BLOCKS: [(usize, usize); 7] =
     [(16, 16), (32, 32), (128, 128), (512, 512), (32, 512), (512, 32), (16, 256)];
+
+/// Stops that the clock filter does not notice, and longer ones: at most one underrun each.
+#[test]
+fn a_writer_that_stops_is_one_underrun() {
+    for length in [0.0014, 0.0019, 0.004, 0.03, 0.5] {
+        for (frames, seed) in BLOCKS.into_iter().flat_map(|b| (0..10).map(move |seed| (b, seed))) {
+            let from = 3.0 + seed as f64 * 0.00137;
+            let heard = interrupted(frames, Fault::WriterStops(from, from + length), 8.0, seed);
+            let name = format!("{frames:?}, {length} s, seed {seed}");
+            let underruns = heard.stats.underruns.load(Relaxed);
+            assert!(underruns <= 1, "{name}: {underruns} underruns");
+            assert!(underruns == 1 || length < 0.03, "{name}: no underrun");
+            assert!((heard.grown - 0.5 * MARGIN * underruns as f64).abs() < 1e-9, "{name}: {}", heard.grown);
+            // What was lost without notice stays in the sound as a gap of that length.
+            let old = heard.too_old(from + length..8.0);
+            assert!(old < 0.0005 + if length < 0.01 { length } else { 0.0 }, "{name}: {old} s too old");
+        }
+    }
+}
 
 /// Nothing is lost, so the frames in the ring are still good: the signal must not wait for new ones.
 #[test]

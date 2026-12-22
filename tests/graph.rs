@@ -555,7 +555,7 @@ fn a_source_that_stops_is_silent_and_comes_back_in_time() {
     let main = Side { rate: 48_000.0, frames: main_frames };
     let target = |margin: f64| target_delay(source, main, margin) / source_rate;
     let underruns = run.stats.underruns.load(Relaxed);
-    assert!((1..=2).contains(&underruns), "{underruns} underruns");
+    assert_eq!(underruns, 1);
     assert_eq!(run.stats.faults(), underruns, "no overruns");
 
     // What was on the way still arrives, and the last sample decays over 64 frames.
@@ -596,6 +596,27 @@ fn a_returning_source_plays_nothing_old_with_large_blocks() {
         let old: Vec<_> = run.heard.iter().filter(|(t, x)| *t >= run.back && x[0] > 0.001).collect();
         let peak = old.iter().fold(0.0f32, |a, (_, x)| a.max(x[0]));
         assert!(old.is_empty(), "phase {phase}: {} samples from before the stop, up to {peak}", old.len());
+    }
+}
+
+/// One stop is one dropout for the user, and the margin grows once, whatever the block sizes are.
+#[test]
+fn a_stop_is_one_underrun() {
+    for source_frames in [16, 32, 128, 512] {
+        for main_frames in [16, 32, 128, 512] {
+            for phase in 0..5 {
+                let run = source_stops(source_frames, main_frames, f64::from(phase) * 0.0013);
+                let underruns = run.stats.underruns.load(Relaxed);
+                assert_eq!(underruns, 1, "source {source_frames}, main {main_frames}, phase {phase}");
+                assert_eq!(
+                    run.stats.faults(),
+                    1,
+                    "source {source_frames}, main {main_frames}, phase {phase}"
+                );
+                let mut after = run.heard.iter().filter(|(t, _)| *t >= run.back);
+                assert!(after.all(|(_, x)| x[0] <= 0.001), "source {source_frames}, main {main_frames}: old");
+            }
+        }
     }
 }
 
