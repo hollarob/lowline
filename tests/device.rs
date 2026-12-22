@@ -6,9 +6,12 @@
 //! signals are quiet. Nothing else may play or record meanwhile. The program needs the microphone
 //! permission; this test never asks for it.
 //!
-//! LOWLINE_PROGRAM is the program to test, LOWLINE_ONLY one of the parts (callback, exact, off,
-//! starts), LOWLINE_TIMES how often `off` and `starts` repeat (default 20), LOWLINE_BUFFER the only
-//! buffer size.
+//! LOWLINE_PROGRAM is the program to test, LOWLINE_ONLY one of the parts (see `main`), LOWLINE_TIMES how
+//! often the parts repeat that do so (default 20), LOWLINE_BUFFER the only buffer size, LOWLINE_DUMP a
+//! file for a recording (two channels of 32-bit floats) that is not as it should be.
+//!
+//! The part `rate` changes the sample rate of the device and sets it back. The parts `returning` and
+//! `across` create an aggregate device "Lowline Test" that contains the looped one, and remove it.
 
 #![cfg(target_os = "macos")]
 
@@ -25,12 +28,16 @@ use lowline::core::util::Planar;
 use lowline::mac::hal;
 use lowline::mac::permission::{self, Permission};
 use lowline::mac::stream::Stream;
+use objc2_core_audio::{AudioHardwareCreateAggregateDevice, AudioHardwareDestroyAggregateDevice};
+use objc2_core_foundation::{CFData, CFDictionary, CFPropertyListCreateWithData};
 use rtrb::{Consumer, Producer, RingBuffer};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::ptr::{NonNull, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 /// A looped device: output `out` comes back on input `back`, and the next ones likewise.
@@ -148,27 +155,41 @@ fn callback(looped: &Loop) {
     assert!(stream.stop().is_empty());
 }
 
-/// The program in a process and a folder of its own, with a lane from the first looped input to the
-/// second looped output. So this process hears on the second input what the program makes of the
-/// first one.
+fn device_config(alias: &str, device: &DeviceInfo) -> String {
+    format!("[device.{alias}]\nuid = \"{}\"\nbuffer = {}\n", device.uid, device.buffer)
+}
+
+/// From the first looped input to the second looped output. So this process hears on the second input
+/// what the program makes of the first one.
+fn lane_config(name: &str, from: &str, to: &str, looped: &Loop) -> String {
+    let (input, output) = (looped.back + 1, looped.out + 2);
+    format!("[[lane]]\nname = \"{name}\"\ninputs = [\"{from}:{input}\"]\noutputs = [\"{to}:{output}\"]\n")
+}
+
+/// The program in a process and a folder of its own.
 struct Program {
     child: Child,
-    lines: BufReader<ChildStdout>,
+    lines: Receiver<String>,
     home: PathBuf,
 }
 
+/// Also after a failed test.
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.child.kill(); // It has usually ended already.
+        let _ = self.child.wait();
+    }
+}
+
 impl Program {
+    /// One lane "Loop" on the looped device.
     fn start(looped: &Loop) -> Self {
+        Self::with(&(device_config("loop", &looped.device) + &lane_config("Loop", "loop", "loop", looped)))
+    }
+
+    fn with(config: &str) -> Self {
         let home = std::env::temp_dir().join(format!("lowline-device-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
-        let config = format!(
-            "[device.loop]\nuid = \"{}\"\nbuffer = {}\n[[lane]]\nname = \"Loop\"\n\
-             inputs = [\"loop:{}\"]\noutputs = [\"loop:{}\"]\n",
-            looped.device.uid,
-            looped.device.buffer,
-            looped.back + 1,
-            looped.out + 2,
-        );
         std::fs::write(home.join("config.toml"), config).unwrap();
         let program = std::env::var_os("LOWLINE_PROGRAM");
         let mut child = Command::new(program.unwrap_or(env!("CARGO_BIN_EXE_lowline").into()))
@@ -177,36 +198,47 @@ impl Program {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let lines = BufReader::new(child.stdout.take().unwrap());
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let (send, lines) = channel();
+        std::thread::spawn(move || output.lines().map_while(Result::ok).try_for_each(|l| send.send(l)));
         let mut program = Self { child, lines, home };
         // Not a fixed time: how long a start takes depends on the disk and on the system.
         program.wait_for("running");
         program
     }
 
+    /// Waits for a state that the program reports after the last [`Self::write`].
     fn wait_for(&mut self, state: &str) {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            assert!(self.lines.read_line(&mut line).unwrap() > 0, "the program ended");
-            if line.contains(state) {
-                return;
+        let mut seen = Vec::new();
+        while !seen.last().is_some_and(|l: &String| l.contains(state)) {
+            match self.lines.recv_timeout(Duration::from_secs(10)) {
+                Ok(line) => seen.push(line),
+                Err(_) => panic!("no \"{state}\" but {seen:?}"),
             }
         }
     }
 
+    fn config(&self) -> String {
+        std::fs::read_to_string(self.home.join("config.toml")).unwrap()
+    }
+
+    fn write(&self, config: &str) {
+        self.lines.try_iter().for_each(drop);
+        std::fs::write(self.home.join("config.toml"), config).unwrap();
+    }
+
+    /// Switches the last lane of the file.
     fn switch(&mut self, on: bool) {
-        let path = self.home.join("config.toml");
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = self.config();
         let text = text.replace("enabled = false\n", "");
-        std::fs::write(path, if on { text } else { text + "enabled = false\n" }).unwrap();
+        self.write(&if on { text } else { text + "enabled = false\n" });
         self.wait_for(if on { "running" } else { "Off" });
     }
 
     fn end(mut self) {
         // SAFETY: a signal to a child that has not been waited for.
         unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-        let rest: Vec<String> = self.lines.by_ref().lines().map(Result::unwrap).collect();
+        let rest: Vec<String> = self.lines.iter().collect();
         assert!(self.child.wait().unwrap().success());
         assert!(!self.home.join("running").exists(), "not ended properly");
         assert!(
@@ -241,31 +273,250 @@ impl Outside {
     }
 }
 
-/// Every sample comes back unchanged, and after the time that Lowline shows in its menu.
-fn exact(looped: &Loop) {
-    let program = Program::start(looped);
+/// The delay in frames after which the program returns every sample unchanged, to the last one.
+/// `skip` leaves out the fade-in.
+fn exact_delay(signal: &[[f32; 2]], skip: usize) -> usize {
+    let sent: Vec<f32> = signal[skip..].iter().map(|x| x[0]).collect();
+    let heard: Vec<f32> = signal[skip..].iter().map(|x| x[1]).collect();
+    assert!(sent[..4096].iter().any(|x| *x != 0.0), "the device does not return its output");
+    assert!(heard.iter().any(|x| *x != 0.0), "the program is silent");
+    let delay = (0..sent.len().min(16_384)).find(|d| heard[*d..].starts_with(&sent[..1024]));
+    let wrong = delay.and_then(|delay| heard[delay..].iter().zip(&sent).position(|(a, b)| a != b));
+    if let (Some(path), true) = (std::env::var_os("LOWLINE_DUMP"), delay.is_none() || wrong.is_some()) {
+        let bytes: Vec<u8> = signal.iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let delay = delay.expect("the signal does not come back unchanged");
+    assert_eq!(wrong, None, "the first lost or changed sample of {}", sent.len());
+    delay
+}
+
+/// Plays noise for a moment and returns the delay of the program.
+fn check_exact(looped: &Loop) -> usize {
     let mut outside = Outside::start(looped, Signal::Noise(Random(7)));
-    seconds(3.0);
+    seconds(1.0);
     let signal = outside.take();
     outside.stream.stop();
+    exact_delay(&signal, looped.device.rate as usize / 2)
+}
+
+/// Every sample comes back unchanged.
+fn exact(looped: &Loop) {
+    let program = Program::start(looped);
+    let delay = check_exact(looped);
     program.end();
-    let rate = looped.device.rate as usize;
-    // From the second second on, far away from the fades.
-    let sent: Vec<f32> = signal[rate..].iter().map(|x| x[0]).collect();
-    let heard: Vec<f32> = signal[rate..].iter().map(|x| x[1]).collect();
-    assert!(sent.iter().any(|x| *x != 0.0), "the device does not return its output: wrong LOWLINE_LOOP?");
-    assert!(heard.iter().any(|x| *x != 0.0), "the program is silent");
-    let delay = (0..rate / 4).find(|d| heard[*d..*d + 4096] == sent[..4096]);
-    let delay = delay.expect("the signal does not come back unchanged");
-    assert_eq!(heard[delay..], sent[..sent.len() - delay], "samples were lost or changed");
     let device = &looped.device;
     let promised = device.input_latency + device.output_latency + 2 * device.buffer;
     println!(
-        "exact: {} frames, bit-exact for {} samples; delay measured {delay} frames = {:.2} ms, calculated {promised}",
+        "exact: {} frames at {} Hz: unchanged after {delay} frames = {:.2} ms; the driver says {promised} = {:.2} ms",
         device.buffer,
-        sent.len() - delay,
+        device.rate,
         delay as f64 / device.rate * 1e3,
+        f64::from(promised) / device.rate * 1e3,
     );
+}
+
+/// Other lanes are switched, the file is edited and broken, all in quick succession, while one lane
+/// plays. That one must not lose a sample. Then it is itself switched quickly.
+fn edits(looped: &Loop, times: usize) {
+    let (input, output) = (looped.back + 2, looped.out + 5);
+    let lanes = |second: bool, third: bool| {
+        let lane = |name: &str, on: bool, output: usize| {
+            format!(
+                "[[lane]]\nname = \"{name}\"\nenabled = {on}\n\
+                 inputs = [\"loop:{input}\"]\noutputs = [\"loop:{output}\"]\n"
+            )
+        };
+        lane("Second", second, output) + &lane("Third", third, output + 1)
+    };
+    let base = device_config("loop", &looped.device) + &lane_config("Loop", "loop", "loop", looped);
+    let mut program = Program::with(&(base.clone() + &lanes(true, false)));
+    let mut outside = Outside::start(looped, Signal::Noise(Random(11)));
+    let mut random = Random(3);
+    let mut signal = Vec::new();
+    seconds(0.5);
+    for _ in 0..times {
+        let text = match (random.next() * 6.0) as u32 {
+            0 => "this is not a configuration".to_string(),
+            1 => format!("# a comment\n{base}{}", lanes(true, true)),
+            choice => base.clone() + &lanes(choice & 1 == 0, choice & 2 == 0),
+        };
+        program.write(&text);
+        seconds(random.next() * 0.7);
+        signal.extend(outside.take());
+    }
+    program.write(&(base.clone() + &lanes(true, true)));
+    seconds(1.0);
+    signal.extend(outside.take());
+    let delay = exact_delay(&signal, looped.device.rate as usize / 4);
+    println!(
+        "edits: {} frames, {times} changes: the other lane lost nothing in {:.1} s, delay {delay}",
+        looped.device.buffer,
+        signal.len() as f64 / looped.device.rate,
+    );
+    outside.stream.stop();
+
+    let enabled = |on: bool| base.clone() + &format!("enabled = {on}\n");
+    for _ in 0..times {
+        for on in [false, true] {
+            program.write(&enabled(on));
+            seconds(random.next() * 0.5);
+        }
+    }
+    seconds(1.5);
+    check_exact(looped);
+    program.write(&enabled(false));
+    program.wait_for("Off");
+    seconds(0.5);
+    assert!(!hal::is_in_use(looped.device.object), "the device stays open although all lanes are off");
+    program.end();
+    println!("edits: {times} quick switches of one lane, then unchanged sound; off closes the device");
+}
+
+/// Sets the rate and waits until the device runs at it.
+fn set_rate(object: u32, rate: f64) -> DeviceInfo {
+    hal::apply(object, &Setting::Rate(rate)).unwrap();
+    for _ in 0..100 {
+        seconds(0.05);
+        if let Some(info) = hal::info(object).filter(|i| i.rate == rate) {
+            return info;
+        }
+    }
+    panic!("the device does not change to {rate} Hz");
+}
+
+/// Another program changes the sample rate; the configuration changes the buffer.
+fn rate(looped: &Loop) {
+    /// Also after a failed test.
+    struct Back(u32, f64);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            set_rate(self.0, self.1);
+        }
+    }
+    let before = looped.device.rate;
+    let mut program = Program::start(looped);
+    {
+        let _back = Back(looped.device.object, before);
+        for rate in [44_100.0, 96_000.0, 48_000.0].into_iter().filter(|r| looped.device.rates.contains(r)) {
+            let device = set_rate(looped.device.object, rate);
+            seconds(2.5);
+            let delay = check_exact(&Loop { device, ..*looped });
+            println!("rate: {rate} Hz: unchanged after {delay} frames = {:.2} ms", delay as f64 / rate * 1e3);
+        }
+    }
+    seconds(2.5);
+    let (old, buffer) = (looped.device.buffer, looped.device.buffer * 2);
+    let config = program.config().replace(&format!("buffer = {old}"), &format!("buffer = {buffer}"));
+    program.write(&config);
+    program.wait_for("running");
+    seconds(0.5);
+    let delay = check_exact(looped);
+    println!(
+        "rate: back at {before} Hz, buffer {old} to {buffer} while running: unchanged after {delay} frames"
+    );
+    program.end();
+}
+
+/// A device that contains the looped one and exists as long as this value.
+struct Aggregate(u32);
+
+const AGGREGATE: &str = "local.lowline.test";
+
+impl Aggregate {
+    fn new(looped: &Loop) -> Self {
+        if let Some(old) = hal::devices().iter().find(|d| d.uid == AGGREGATE) {
+            drop(Self(old.object)); // Left over from a test that was killed.
+            seconds(1.0);
+        }
+        let text = format!(
+            "<plist version=\"1.0\"><dict><key>uid</key><string>{AGGREGATE}</string>\
+             <key>name</key><string>Lowline Test</string><key>private</key><integer>0</integer>\
+             <key>master</key><string>{0}</string><key>subdevices</key><array><dict>\
+             <key>uid</key><string>{0}</string></dict></array></dict></plist>",
+            looped.device.uid
+        );
+        let mut object = 0;
+        // SAFETY: the property list is a dictionary with the documented keys; `object` gets the device.
+        let code = unsafe {
+            let data = CFData::from_bytes(text.as_bytes());
+            let list = CFPropertyListCreateWithData(None, Some(&data), 0, null_mut(), null_mut()).unwrap();
+            let description = list.downcast_ref::<CFDictionary>().unwrap();
+            AudioHardwareCreateAggregateDevice(description, NonNull::from(&mut object))
+        };
+        assert_eq!(code, 0, "no aggregate device");
+        Self(object)
+    }
+
+    fn info(&self) -> DeviceInfo {
+        for _ in 0..100 {
+            seconds(0.05);
+            if let Some(info) = hal::info(self.0).filter(|i| i.inputs > 0 && i.outputs > 0) {
+                return info;
+            }
+        }
+        panic!("the aggregate device does not appear");
+    }
+}
+
+impl Drop for Aggregate {
+    fn drop(&mut self) {
+        // SAFETY: created above.
+        let code = unsafe { AudioHardwareDestroyAggregateDevice(self.0) };
+        assert_eq!(code, 0, "the device \"Lowline Test\" is left over");
+    }
+}
+
+/// The device of a lane disappears while it plays, and comes back.
+fn returning(looped: &Loop, times: usize) {
+    let mut aggregate = Some(Aggregate::new(looped));
+    let mut info = aggregate.as_ref().unwrap().info();
+    info.buffer = looped.device.buffer;
+    let config = device_config("test", &info) + &lane_config("Loop", "test", "test", looped);
+    let mut program = Program::with(&config);
+    for _ in 0..times {
+        seconds(0.5);
+        check_exact(looped);
+        drop(aggregate.take());
+        program.wait_for("Waiting");
+        seconds(0.5);
+        aggregate = Some(Aggregate::new(looped));
+        program.wait_for("running");
+    }
+    seconds(0.5);
+    let delay = check_exact(looped);
+    program.end();
+    drop(aggregate);
+    println!(
+        "returning: {} frames, {times} times gone and back, unchanged after {delay} frames",
+        info.buffer
+    );
+}
+
+/// From the looped device to the aggregate: two callbacks, with ring and resampler in between.
+fn across(looped: &Loop) {
+    let aggregate = Aggregate::new(looped);
+    let mut info = aggregate.info();
+    info.buffer = looped.device.buffer;
+    let config = device_config("loop", &looped.device)
+        + &device_config("test", &info)
+        + &lane_config("Loop", "loop", "test", looped);
+    let program = Program::with(&config);
+    let mut outside = Outside::start(looped, Signal::Sine(0));
+    seconds(12.0);
+    let signal: Vec<f32> = outside.take().iter().map(|x| x[1]).collect();
+    outside.stream.stop();
+    program.end();
+    drop(aggregate);
+    let part = &signal[signal.len() - (1 << 18)..];
+    let distortion = common::thd_n(part, 997.0, looped.device.rate);
+    println!(
+        "across: {} frames, THD+N {distortion:.1} dB, gaps {:?}",
+        looped.device.buffer,
+        gaps(&signal[24_000..])
+    );
+    assert!(gaps(&signal[24_000..]).is_empty());
+    assert!(distortion < -85.0);
 }
 
 /// Where a sine is interrupted: begin and length of each run of at least 8 zeros between sound. The
@@ -389,8 +640,22 @@ fn main() {
         if wanted("off") {
             off(&looped, times);
         }
-        if wanted("starts") && buffer == sizes[0] {
-            starts(&looped, times);
+        if wanted("edits") {
+            edits(&looped, times);
+        }
+        if wanted("across") {
+            across(&looped);
+        }
+        if buffer == sizes[0] {
+            if wanted("starts") {
+                starts(&looped, times);
+            }
+            if wanted("rate") {
+                rate(&looped);
+            }
+            if wanted("returning") {
+                returning(&looped, times.div_ceil(4));
+            }
         }
     }
     println!("device test ... ok");
