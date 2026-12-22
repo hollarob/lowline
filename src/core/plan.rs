@@ -1,0 +1,329 @@
+//! What should run, given the configuration and the devices that are there. Pure functions.
+
+use super::config::{Config, DeviceConfig, LaneConfig, PluginId};
+
+/// A device as the system reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceInfo {
+    /// Changes whenever the device is connected again.
+    pub object: u32,
+    pub uid: String,
+    pub name: String,
+    pub inputs: usize,
+    pub outputs: usize,
+    pub rate: f64,
+    pub buffer: u32,
+    pub buffer_range: (u32, u32),
+    pub rates: Vec<f64>,
+    /// Frames between the converter and the buffer, without the buffer itself.
+    pub input_latency: u32,
+    pub output_latency: u32,
+    /// Why it cannot be used, for example an unusual sample format.
+    pub problem: Option<String>,
+}
+
+/// Everything a device's callback depends on. If any of it changes, the callback is set up anew.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceSpec {
+    pub object: u32,
+    pub uid: String,
+    pub inputs: usize,
+    pub outputs: usize,
+    pub rate: f64,
+    pub buffer: u32,
+    /// Channels that any configured lane uses, also a disabled one: switching a lane on must not
+    /// interrupt the others.
+    pub used_inputs: Vec<usize>,
+    pub used_outputs: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginSpec {
+    pub id: PluginId,
+    pub channels_in: usize,
+    pub channels_out: usize,
+}
+
+/// Channels that a lane exchanges with a device other than its clock device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remote<T> {
+    pub uid: String,
+    pub channels: Vec<T>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputTap {
+    pub lane: usize,
+    pub device: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutputTap {
+    pub lane: usize,
+    pub device: usize,
+    pub gain: f32,
+}
+
+/// Everything a running lane depends on. If any of it changes, the lane is built anew.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaneSpec {
+    pub clock: String,
+    pub channels: usize,
+    pub local_inputs: Vec<InputTap>,
+    pub remote_inputs: Vec<Remote<InputTap>>,
+    pub plugins: Vec<PluginSpec>,
+    pub local_outputs: Vec<OutputTap>,
+    pub remote_outputs: Vec<Remote<OutputTap>>,
+    pub margin_ms: f64,
+}
+
+impl LaneSpec {
+    pub fn uses(&self, uid: &str) -> bool {
+        self.clock == uid
+            || self.remote_inputs.iter().any(|r| r.uid == uid)
+            || self.remote_outputs.iter().any(|r| r.uid == uid)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Wanted {
+    Off,
+    /// The reason goes into the menu.
+    Waiting(String),
+    /// With the outputs that are missing.
+    Run(LaneSpec, Vec<String>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub devices: Vec<DeviceSpec>,
+    /// In the order of the configuration.
+    pub lanes: Vec<(String, Wanted)>,
+}
+
+/// Finds a configured device: by UID, else by name if exactly one device has it.
+pub fn find<'d>(wanted: &DeviceConfig, devices: &'d [DeviceInfo]) -> Option<&'d DeviceInfo> {
+    let by_uid = wanted.uid.as_ref().and_then(|uid| devices.iter().find(|d| d.uid == *uid));
+    by_uid.or_else(|| {
+        let name = wanted.name.as_ref()?;
+        let mut same = devices.iter().filter(|d| d.name == *name);
+        same.next().filter(|_| same.next().is_none())
+    })
+}
+
+/// `paused` keeps all lanes off without changing the configuration (after repeated crashes).
+/// `ready` has the last word on a lane that could run, for example until its plugins are loaded.
+pub fn plan(
+    config: &Config,
+    devices: &[DeviceInfo],
+    paused: bool,
+    mut ready: impl FnMut(&str, &LaneSpec) -> Result<(), String>,
+) -> Plan {
+    let mut plan = Plan::default();
+    for lane in &config.lanes {
+        let wanted = if !lane.enabled || paused {
+            Wanted::Off
+        } else {
+            let spec = lane_spec(lane, config, devices);
+            match spec.and_then(|(spec, missing)| ready(&lane.name, &spec).map(|()| (spec, missing))) {
+                Ok((spec, missing)) => Wanted::Run(spec, missing),
+                Err(reason) => Wanted::Waiting(reason),
+            }
+        };
+        plan.lanes.push((lane.name.clone(), wanted));
+    }
+    for info in devices {
+        let used = |(_, wanted): &(String, Wanted)| match wanted {
+            Wanted::Run(spec, _) => spec.uses(&info.uid),
+            _ => false,
+        };
+        if plan.lanes.iter().any(used) && !plan.devices.iter().any(|d| d.uid == info.uid) {
+            plan.devices.push(device_spec(info, config, devices));
+        }
+    }
+    plan
+}
+
+fn device_spec(info: &DeviceInfo, config: &Config, devices: &[DeviceInfo]) -> DeviceSpec {
+    let is_it = |device: usize| {
+        config.devices.get(device).and_then(|d| find(d, devices)).is_some_and(|d| d.uid == info.uid)
+    };
+    let sorted = |channels: &mut dyn Iterator<Item = usize>, count: usize| {
+        let mut channels: Vec<usize> = channels.filter(|c| *c < count).collect();
+        channels.sort_unstable();
+        channels.dedup();
+        channels
+    };
+    let mut inputs = config.lanes.iter().flat_map(|l| &l.inputs);
+    let mut outputs = config.lanes.iter().flat_map(|l| &l.outputs).map(|o| &o.to);
+    DeviceSpec {
+        object: info.object,
+        uid: info.uid.clone(),
+        inputs: info.inputs,
+        outputs: info.outputs,
+        rate: info.rate,
+        buffer: info.buffer,
+        used_inputs: sorted(&mut inputs.by_ref().filter(|p| is_it(p.device)).map(|p| p.channel), info.inputs),
+        used_outputs: sorted(
+            &mut outputs.by_ref().filter(|p| is_it(p.device)).map(|p| p.channel),
+            info.outputs,
+        ),
+    }
+}
+
+fn lane_spec(
+    lane: &LaneConfig,
+    config: &Config,
+    devices: &[DeviceInfo],
+) -> Result<(LaneSpec, Vec<String>), String> {
+    let resolve = |index: usize| -> Result<&DeviceInfo, String> {
+        let wanted = &config.devices[index];
+        let found = find(wanted, devices).ok_or_else(|| format!("{} is missing", wanted.label()))?;
+        match &found.problem {
+            Some(problem) => Err(format!("{}: {problem}", found.name)),
+            None => Ok(found),
+        }
+    };
+    let first = lane.outputs.first().ok_or("no outputs")?;
+    let clock = resolve(first.to.device)?;
+
+    let mut spec = LaneSpec {
+        clock: clock.uid.clone(),
+        channels: lane.inputs.len(),
+        local_inputs: Vec::new(),
+        remote_inputs: Vec::new(),
+        plugins: Vec::new(),
+        local_outputs: Vec::new(),
+        remote_outputs: Vec::new(),
+        margin_ms: lane.margin_ms,
+    };
+    for (place, port) in lane.inputs.iter().enumerate() {
+        let device = resolve(port.device)?;
+        if port.channel >= device.inputs {
+            return Err(format!("{} has no input {}", device.name, port.channel + 1));
+        }
+        let tap = InputTap { lane: place, device: port.channel };
+        if device.uid == clock.uid {
+            spec.local_inputs.push(tap);
+        } else {
+            remote(&mut spec.remote_inputs, &device.uid).push(tap);
+        }
+    }
+    let mut channels = lane.inputs.len();
+    for plugin in &lane.plugins {
+        let channels_out = plugin.channels_out.unwrap_or(channels);
+        spec.plugins.push(PluginSpec { id: plugin.id, channels_in: channels, channels_out });
+        channels = channels_out;
+    }
+    let mut missing = Vec::new();
+    for (place, output) in lane.outputs.iter().enumerate() {
+        let device = match resolve(output.to.device) {
+            Ok(device) if output.to.channel < device.outputs => device,
+            problem => {
+                let reason = match problem {
+                    Ok(device) => format!("{} has no output {}", device.name, output.to.channel + 1),
+                    Err(reason) => reason,
+                };
+                // Without its first output a lane has no clock.
+                if place == 0 {
+                    return Err(reason);
+                }
+                if !missing.contains(&reason) {
+                    missing.push(reason);
+                }
+                continue;
+            }
+        };
+        let tap = OutputTap { lane: output.from, device: output.to.channel, gain: output.gain() };
+        if device.uid == clock.uid {
+            spec.local_outputs.push(tap);
+        } else {
+            remote(&mut spec.remote_outputs, &device.uid).push(tap);
+        }
+    }
+    Ok((spec, missing))
+}
+
+fn remote<'r, T>(remotes: &'r mut Vec<Remote<T>>, uid: &str) -> &'r mut Vec<T> {
+    let index = remotes.iter().position(|r| r.uid == uid).unwrap_or_else(|| {
+        remotes.push(Remote { uid: uid.to_string(), channels: Vec::new() });
+        remotes.len() - 1
+    });
+    &mut remotes[index].channels
+}
+
+/// A device setting that differs from the configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Setting {
+    Buffer(u32),
+    Rate(f64),
+}
+
+/// The settings to change before the lanes run. Only devices of enabled lanes are touched, and
+/// each setting is tried once per connection: a device that refuses is used as it is.
+pub fn settings(config: &Config, devices: &[DeviceInfo], tried: &[(u32, Setting)]) -> Vec<(u32, Setting)> {
+    let mut result = Vec::new();
+    for (index, wanted) in config.devices.iter().enumerate() {
+        let used = config.lanes.iter().filter(|l| l.enabled).any(|l| {
+            l.inputs.iter().any(|p| p.device == index) || l.outputs.iter().any(|o| o.to.device == index)
+        });
+        let Some(info) = find(wanted, devices).filter(|_| used) else { continue };
+        let rate = wanted.sample_rate.filter(|r| *r != info.rate && info.rates.contains(r));
+        let buffer = wanted.buffer.map(|b| b.clamp(info.buffer_range.0, info.buffer_range.1.max(1)));
+        let buffer = buffer.filter(|b| *b != info.buffer);
+        for setting in rate.map(Setting::Rate).into_iter().chain(buffer.map(Setting::Buffer)) {
+            let entry = (info.object, setting);
+            if !tried.contains(&entry) {
+                result.push(entry);
+            }
+        }
+    }
+    result
+}
+
+/// The steps from what runs to what should run, in this order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Changes {
+    pub stop_lanes: Vec<String>,
+    pub stop_devices: Vec<String>,
+    pub start_devices: Vec<DeviceSpec>,
+    pub start_lanes: Vec<(String, LaneSpec)>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+pub fn changes(devices: &[DeviceSpec], lanes: &[(String, LaneSpec)], plan: &Plan) -> Changes {
+    let mut changes = Changes::default();
+    for old in devices {
+        if !plan.devices.contains(old) {
+            changes.stop_devices.push(old.uid.clone());
+        }
+    }
+    changes.start_devices = plan.devices.iter().filter(|d| !devices.contains(d)).cloned().collect();
+    let disturbed = |spec: &LaneSpec| changes.stop_devices.iter().any(|uid| spec.uses(uid));
+    let wanted: Vec<(&String, &LaneSpec)> = plan
+        .lanes
+        .iter()
+        .filter_map(|(name, wanted)| match wanted {
+            Wanted::Run(spec, _) => Some((name, spec)),
+            _ => None,
+        })
+        .collect();
+    let stays = |name: &String, spec: &LaneSpec| {
+        !disturbed(spec)
+            && wanted.contains(&(name, spec))
+            && lanes.iter().any(|l| l.0 == *name && l.1 == *spec)
+    };
+    changes.stop_lanes =
+        lanes.iter().filter(|(name, spec)| !stays(name, spec)).map(|(name, _)| name.clone()).collect();
+    changes.start_lanes = wanted
+        .iter()
+        .filter(|(name, spec)| !stays(name, spec))
+        .map(|(name, spec)| ((*name).clone(), (*spec).clone()))
+        .collect();
+    changes
+}

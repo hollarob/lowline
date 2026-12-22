@@ -1,0 +1,67 @@
+[package]
+name = "lowline"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "macOS tray program that runs Audio Unit chains between audio devices with ultra low latency"
+license-file = "LICENSE"
+repository = "https://github.com/hollarob/lowline"
+publish = false
+
+[dependencies]
+rtrb = "0.4.1"
+# Without the FFT resamplers, which are not used.
+rubato = { version = "5.1.1", default-features = false }
+audioadapter-buffers = "5.2.0"
+toml_edit = "0.25.22"
+# Allocation guard; compiled to nothing in release builds.
+assert_no_alloc = "1.1.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.192"
+block2 = "0.6.2"
+objc2 = "0.6.5"
+dispatch2 = "0.3.1"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "NSArray", "NSBundle", "NSGeometry", "NSNotification", "NSObject",
+    "NSOperation", "NSString", "NSThread", "NSURL",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "objc2-core-foundation", "NSApplication", "NSButton", "NSCell", "NSControl", "NSGraphics",
+    "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar",
+    "NSStatusBarButton", "NSStatusItem", "NSView", "NSViewController", "NSWindow", "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "CFBase", "CFData", "CFDictionary", "CFError", "CFNumber", "CFPropertyList", "CFRunLoop",
+    "CFString", "CFURL",
+] }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = [
+    "std", "AudioHardware", "HostTime", "libc", "objc2-core-audio-types",
+] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = [
+    "std", "bitflags", "CoreAudioBaseTypes",
+] }
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = [
+    "std", "bitflags", "block2", "AUComponent", "AudioComponent", "AudioUnitProperties",
+    "objc2-core-audio-types", "objc2-core-foundation", "libc",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+# The simulations run minutes of audio; without optimisation they take too long.
+[profile.dev]
+opt-level = 1
+[profile.dev.package.rubato]
+opt-level = 3
+
+[[test]]
+name = "plugin"
+harness = false
+
+[[test]]
+name = "device"
+harness = false

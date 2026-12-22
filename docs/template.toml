@@ -1,0 +1,15 @@
+# Lowline configuration. It is read again whenever this file is saved.
+#
+# `lowline devices` prints the devices with their channels, `lowline plugins` the effects.
+# The program is inside the app: /Applications/Lowline.app/Contents/MacOS/lowline
+#
+# [device.interface]
+# name = "My Interface"
+# buffer = 32                # frames; fewer = lower latency, more = safer
+#
+# [[lane]]
+# name = "Speakers"
+# inputs = ["interface:1", "interface:2"]
+# outputs = ["interface:3", "interface:4"]
+# [[lane.plugin]]
+# id = "aufx/abcd/Manu"

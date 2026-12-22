@@ -1,0 +1,24 @@
+# A Focusrite Scarlett 18i8 with a room correction plugin.
+#
+# The Mac plays to channels that the interface loops back to its inputs 11 and 12. Lowline takes them
+# from there, corrects them for the room and sends them to the speakers on outputs 3 and 4.
+# `lowline devices` prints the names and numbers of your devices.
+
+[device.scarlett]
+name = "Scarlett 18i8 USB"
+# uid = "..."              # better than the name if you have two of them
+buffer = 16                # frames; 32 is safer when the Mac is busy
+
+[[lane]]
+name = "Speakers"
+inputs = ["scarlett:11", "scarlett:12"]
+outputs = ["scarlett:3", "scarlett:4"]
+[[lane.plugin]]
+id = "aufx/PSTj/SoWp"      # SoundID Reference, see `lowline plugins`
+
+# The same signal without the plugin for the second headphone output.
+[[lane]]
+name = "Phones 2"
+enabled = false
+inputs = ["scarlett:11", "scarlett:12"]
+outputs = ["scarlett:5", "scarlett:6"]

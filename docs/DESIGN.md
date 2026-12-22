@@ -1,0 +1,159 @@
+# Lowline: design
+
+Lowline is a macOS tray program that keeps audio plugin chains running between
+audio devices, with the lowest latency the hardware allows. It was made for one job
+(loopback of an audio interface, room correction, speakers) but is general: any number of **lanes**, each with n inputs, a chain of x plugins and
+m outputs, across devices and sample rates. It is silent: no notifications, no
+dialogs, ever. State is visible in the menu only.
+
+Target: macOS 14.2 or later, Apple Silicon, Rust stable. Not for the App Store.
+
+## Measured facts (December 2026, one Mac with an M3 Pro and a Scarlett 18i8)
+
+- Scarlett 18i8 USB, 48 kHz: 20 inputs, 8 outputs, buffer 15 to 4096 frames. Fixed driver delay
+  in + out = 176 frames (3.7 ms). In-to-out = (176 + 2 x buffer) / rate: 16 frames 4.3 ms, 32 frames 5.0 ms.
+  This is calculated from what the driver reports. See `spikes/device_latency.c`.
+- SoundID Reference AU (`aufx`/`PSTj`/`SoWp`, AUv2, JUCE, v5.13.2, arm64), hosted in process: 13 to 23 us per
+  block of 16 frames on average, 200 us at most (deadline 333 us) on a real-time thread, no deadline missed.
+  It loads in 0.2 to 1.8 s. Its state (`ClassInfo`) is 2 to 3 MB and works at once, also when it is set before
+  the plugin is initialised. See `spikes/au_bench.c` and `tests/plugin.rs`.
+- Loading a state makes SoundID write to its own shared files (settings, target presets), in every host.
+
+## Signal model
+
+    lane:  inputs[0..n] -> plugin 1 -> ... -> plugin x -> outputs[0..m]
+
+- An input is one channel of one device; its place in the list is the lane channel.
+- An output takes one lane channel (`from`, default: its own place in the list) to one channel of one device,
+  with a gain in dB. The same lane channel may feed several outputs, on several devices.
+- Lanes that write to the same device channel are summed. No limiter; output is clipped to +-1.0 only at the end.
+- A plugin may change the channel count (`channels_out`) if the AU supports it.
+
+## Clocks and sample rates
+
+- Each device in use has exactly one `AudioDeviceIOProc`, with only the needed streams enabled if the device allows it.
+  Needed are the streams of all configured lanes, also of those that are off: switching a lane on must not restart
+  the device and interrupt the others.
+- A lane runs in the callback of its **clock device**: the device of its first output.
+- Inputs on the clock device are read in the same callback: no ring buffer, no resampling, no added latency.
+  This is the fast path and must stay bit-exact when the chain is empty and the gain is 0 dB.
+- Everything that crosses devices goes through a single-producer single-consumer ring and an asynchronous resampler
+  that also corrects clock drift (a slow control loop, ratio change at most +-0.1 %, inaudible). Different nominal
+  rates are the same path with another ratio.
+- The loop does not use the ring's fill level: that jumps by a whole block with every callback, and once more
+  whenever the two callbacks overtake each other. Each device's callback times are smoothed (delay-locked loop) and
+  the writer sends them along with the audio. So the reader knows what the writer's clock has produced at any
+  moment, and controls the true delay.
+- Target delay = one block of the writer + one block of the reader + half the filter + a margin for late callbacks
+  (`margin_ms` of the lane, default 1 ms). After an underrun the margin grows by half, up to 8 ms.
+- Resampler: rubato, asynchronous sinc (Blackman-Harris, 48 to 96 taps, delay 0.3 to 0.7 ms). It does not allocate
+  while running, ramps its ratio and adds no more delay than half its filter. The filter is centred on the lower
+  Nyquist frequency: up to 20 kHz everything passes and nothing folds back (19 kHz at 44.1 kHz, to keep it short).
+- Device sample rates are left as they are unless the config sets one. If a rate, buffer size or stream layout changes
+  from outside, the lanes on that device are rebuilt silently.
+
+## Real-time rules
+
+In a callback: no allocation, no locks, no system calls, no Objective-C or Rust code that can block or panic, no
+logging (the callback reads the clock, which is no system call on macOS). Buffers are allocated beforehand for the largest block. Debug and test builds check this with an
+allocation guard. Denormals are flushed. `catch_unwind` is not a substitute for panic-free code.
+
+Changes reach the callback as prepared nodes (a lane, or one end of a link between devices) through a lock-free ring;
+nodes that have faded out go back through another one and are dropped on the control thread. Unlike a swap of the
+whole graph, this leaves all other lanes untouched, including their plugins and resamplers. A changed lane first fades
+out and comes back, then the new one starts, because both use the same plugin. Fades take 5 ms.
+
+Counters written by the callback (atomics): blocks, overloads (from `kAudioDeviceProcessorOverload` and from own timing),
+ring under- and overruns, longest and average load.
+
+## Devices that come and go
+
+Devices are known by UID, with the name as a fallback if exactly one device has it. The control thread is the main
+thread, because plugins want to be loaded and changed there; audio does not depend on it. It listens to the
+device list, `DeviceIsAlive`, nominal rate, buffer size, stream configuration, exclusive use, and system sleep and
+wake, waits 300 ms (at most 2 s) for the events to settle, and then reconciles: desired state (config) against actual state (devices). A lane with a
+missing clock device or a missing input device is "waiting" and produces nothing; outputs on a missing device are
+skipped while the others go on. When the device is back, the lane starts again by itself. Nothing is shown except the
+state in the menu.
+
+A device that does not start is tried again after 1, 2, 4 ... 32 s. Every 5 s a watchdog looks whether the callbacks are
+still called. Lowline runs all the time, so it tells CoreAudio that the Mac may sleep although a device is running
+(`kAudioHardwarePropertySleepingIsAllowed`).
+
+## Plugins
+
+- AUv2 through `AudioComponentInstanceNew` on the main thread, AUv3 through `AudioComponentInstantiate`, in process
+  where possible. AUv3 is untested. Effects first (`aufx`, `aumf`).
+- State is read from and written to `~/Library/Application Support/Lowline/plugins/<lane>-<slot>.plist`
+  (property list of `kAudioUnitProperty_ClassInfo`): on closing the window, on quit, and at most once a minute if it
+  changed, always only while the window is open. Nothing else changes the settings, and reading 3 MB of state every
+  minute would be waste. A state that the plugin does not accept makes the lane fail and is never overwritten. Write to a temporary file, then rename. The previous version is kept once.
+- The window comes from `kAudioUnitProperty_CocoaUI` or `kAudioUnitProperty_RequestViewController`; without one, the generic Apple view. It opens on request only.
+- If a plugin is missing or fails, the lane is **silent**, not bypassed: the unprocessed signal can be much louder.
+  "Bypass" is a deliberate action in the menu.
+- Lanes that are off have no plugins loaded.
+- A plugin crash ends the process. launchd starts it again. After three crashes within two minutes the lanes start
+  switched off, and the menu says so.
+
+## Configuration
+
+`~/Library/Application Support/Lowline/config.toml`, read at start and again whenever the file changes. A file with
+an error changes nothing; the running setup continues and the menu shows the message with its line. The menu writes
+only `enabled`, `bypass` and `buffer`, without destroying comments (`toml_edit`).
+
+    [device.scarlett]
+    uid = "..."                # `lowline devices` prints them
+    name = "Scarlett 18i8 USB" # used if uid is missing
+    buffer = 16                # frames; raised to the device's minimum
+    # sample_rate = 48000      # only if Lowline should set it
+
+    [[lane]]
+    name = "Speakers"
+    enabled = true             # the default
+    # margin_ms = 1.0          # reserve between devices, see above
+    inputs = ["scarlett:11", "scarlett:12"]
+    outputs = ["scarlett:3", "scarlett:4"]
+    [[lane.plugin]]
+    id = "aufx/PSTj/SoWp"      # `lowline plugins` prints them
+    # bypass = false
+    # channels_out = 2         # default: as many as go in
+
+    [[lane]]
+    name = "Phones 2"
+    enabled = false
+    inputs = ["scarlett:11", "scarlett:12"]
+    outputs = [{ to = "scarlett:5", gain_db = 0.0 }, "scarlett:6"]
+
+Channels count from 1. An output takes the lane channel with its own place in the list, or the one in `from`. `buffer`
+and `sample_rate` are set once per connection and only for devices of enabled lanes; a device that refuses is used as it
+is. `LOWLINE_HOME` replaces the folder.
+
+## Tray
+
+One icon (template image, dimmed when nothing runs). The menu is built when it opens:
+
+    Speakers  -  running, 4.3 ms, 5 %            > On | SoundID: open window, bypass | 0 faults (reset)
+    Phones 2  -  off                             > On
+    -----
+    Scarlett 18i8 USB  -  48 kHz                 > Buffer 16, 32, 64, 128
+    -----
+    Edit configuration...   Open at Login   Quit
+
+Problems (a broken config, a failed save) are lines at the top. The latency is calculated from what the drivers and
+plugins report, for the slowest input to the first output. Faults are under- and overruns, plugin errors and
+overloads of the clock device.
+
+Not in version 1: editing the wiring in the menu, meters, recording, MIDI, VST3.
+
+## Command line
+
+The same binary: `lowline devices`, `lowline plugins`, `lowline check [config]`, `lowline import-state <file> <lane> <slot>`,
+`lowline run --headless [--seconds n]`. Without arguments it is the tray program.
+
+## Permission and signing
+
+Reading any input, a loopback included, needs the microphone permission: `NSMicrophoneUsageDescription`, bundle id
+`local.lowline`, `LSUIElement`. The app bundle is signed with an Apple Development certificate if there is one, so that
+the permission survives a rebuild, else ad hoc. No hardened runtime: third-party plugins must load. Without permission macOS delivers
+silence, so the program detects the state, opens no device without it, and shows it in the menu. macOS asks once, when a
+lane is switched on for the first time.
