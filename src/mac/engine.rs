@@ -239,9 +239,9 @@ impl Engine {
         self.update_plugins();
 
         let config = self.config.clone();
-        let infos = std::mem::take(&mut self.infos);
+        // A copy, because the plugins ask for the sample rate of their device meanwhile.
+        let infos = self.infos.clone();
         let mut plan = plan(&config, &infos, self.paused, |lane, spec| self.is_ready(lane, spec));
-        self.infos = infos;
         self.watch.keep(|object| plan.devices.iter().any(|d| d.object == object));
         self.stop_what_changed(&plan);
         let failed = self.start_what_is_missing(&plan);
@@ -346,7 +346,8 @@ impl Engine {
             Permission::Denied => return Err(Reason::AccessDenied),
         }
         for (slot, plugin) in spec.plugins.iter().enumerate() {
-            let rate = self.infos.iter().find(|d| d.uid == spec.clock).map_or(0.0, |d| d.rate);
+            let rate = self.infos.iter().find(|d| d.uid == spec.clock).map(|d| d.rate);
+            let rate = rate.ok_or("its device is not there")?;
             self.load(&(lane.to_string(), slot), plugin, rate)?;
         }
         Ok(())
