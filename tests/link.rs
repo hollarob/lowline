@@ -370,6 +370,14 @@ fn blocks_of_changing_size_are_no_gap() {
     }
 }
 
+/// Also a lane that was given no reserve gets one when it needs it.
+#[test]
+fn a_margin_of_zero_grows() {
+    let (faults, target, _) = steady(16, &[16], 16, 0.0);
+    println!("{faults} underruns, target {:.2} ms", target * 1e3);
+    assert!((1..10).contains(&faults), "{faults} underruns");
+}
+
 /// The writer runs first, as when the reader's device takes longer to start.
 #[test]
 fn a_late_first_start_hears_nothing_old() {

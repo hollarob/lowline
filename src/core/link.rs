@@ -19,7 +19,9 @@ use std::sync::atomic::Ordering::Relaxed;
 
 /// Largest correction of the resampling ratio, 0.1 %. Clocks differ by about a tenth of that.
 pub const MAX_CORRECTION: f64 = 1e-3;
-/// The margin grows after an underrun, up to this.
+/// The margin grows after an underrun, from at least this ...
+const MIN_GROWN_MARGIN_SECONDS: f64 = 0.000_25;
+/// ... up to this.
 const MAX_MARGIN_SECONDS: f64 = 0.008;
 /// What the ring holds beyond twice the largest delay, for blocks that arrive while the reader pauses.
 /// A delay that is too long by this much is given up, so the reader never goes on after a full ring.
@@ -419,7 +421,8 @@ impl Reader {
             self.running = false;
             if !self.closing {
                 self.stats.underruns.fetch_add(1, Relaxed);
-                self.margin = (self.margin * 1.5).clamp(self.margin, MAX_MARGIN_SECONDS.max(self.margin));
+                let grown = (self.margin * 1.5).max(MIN_GROWN_MARGIN_SECONDS);
+                self.margin = grown.min(MAX_MARGIN_SECONDS.max(self.margin));
             }
         }
         for (channel, last) in self.tail.iter().enumerate() {
