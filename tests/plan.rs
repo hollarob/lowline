@@ -216,14 +216,19 @@ fn an_unusable_device_and_a_crash_pause() {
 fn settings_are_tried_once_and_only_where_needed() {
     let config = Config::parse(CONFIG).unwrap();
     let main = DeviceInfo { buffer: 512, ..main_device(1) };
+    let tried = |setting: Setting| Tried { object: 1, setting, rate: main_device(1).rate };
     let wanted = settings(&config, &[main.clone(), extra_device(9)], &[]);
-    assert_eq!(wanted, [(1, Setting::Buffer(16))]);
+    assert_eq!(wanted, [tried(Setting::Buffer(16))]);
     // Refused: the device stays as it is. Connected again: another try.
     assert!(settings(&config, std::slice::from_ref(&main), &wanted).is_empty());
     assert_eq!(settings(&config, &[DeviceInfo { object: 2, ..main.clone() }], &wanted).len(), 1);
+    // Another rate: macOS has changed the buffer too, so it is set again. A rate is asked for once.
+    let faster = [DeviceInfo { rate: 96_000.0, ..main.clone() }];
+    assert!(wanted[0].counts(std::slice::from_ref(&main)) && !wanted[0].counts(&faster));
+    assert!(tried(Setting::Rate(48_000.0)).counts(&faster) && !wanted[0].counts(&[]));
     // Raised to what the device can do.
     let coarse = DeviceInfo { buffer_range: (32, 512), ..main.clone() };
-    assert_eq!(settings(&config, &[coarse], &[]), [(1, Setting::Buffer(32))]);
+    assert_eq!(settings(&config, &[coarse], &[]), [tried(Setting::Buffer(32))]);
     // Nothing is touched while all lanes are off.
     let mut off = config.clone();
     off.lanes.iter_mut().for_each(|l| l.enabled = false);
@@ -231,7 +236,7 @@ fn settings_are_tried_once_and_only_where_needed() {
     // A sample rate only if the device has it.
     let rate = |rate: &str| CONFIG.replace("buffer = 16", &format!("sample_rate = {rate}"));
     let config = Config::parse(&rate("96000")).unwrap();
-    assert_eq!(settings(&config, std::slice::from_ref(&main), &[]), [(1, Setting::Rate(96_000.0))]);
+    assert_eq!(settings(&config, std::slice::from_ref(&main), &[]), [tried(Setting::Rate(96_000.0))]);
     let config = Config::parse(&rate("88200")).unwrap();
     assert!(settings(&config, &[main], &[]).is_empty());
 }

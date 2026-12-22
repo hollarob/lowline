@@ -75,7 +75,7 @@ pub struct Engine {
     lanes: Vec<RunningLane>,
     failures: BTreeMap<String, Reason>,
     plugins: BTreeMap<SlotKey, Plugin>,
-    tried: Vec<(u32, Setting)>,
+    tried: Vec<Tried>,
     system_listener: Option<Listener>,
     listeners: Vec<Listener>,
     next: u64,
@@ -226,9 +226,9 @@ impl Engine {
 
     fn change_settings(&mut self) {
         let tried = self.tried.len();
-        self.tried.retain(|(object, _)| self.infos.iter().any(|d| d.object == *object));
+        self.tried.retain(|t| t.counts(&self.infos));
         if self.tried.len() < tried {
-            // A device has gone, and with it what it refused.
+            // What a device refused no longer matters.
             self.problems.remove("setting");
         }
         if self.paused {
@@ -239,10 +239,10 @@ impl Engine {
             return;
         }
         self.problems.remove("setting");
-        for (object, setting) in wanted {
-            if let Err(e) = hal::apply(object, &setting) {
-                let device = self.device_name(|d| d.object == object);
-                let title = match setting {
+        for new in wanted {
+            if let Err(e) = hal::apply(new.object, &new.setting) {
+                let device = self.device_name(|d| d.object == new.object);
+                let title = match new.setting {
                     Setting::Buffer(frames) => format!("{device} refuses {frames} frames"),
                     Setting::Rate(rate) => format!("{device} refuses {} kHz", rate / 1000.0),
                 };
@@ -250,10 +250,9 @@ impl Engine {
                 self.problems.insert("setting", problem);
             }
             // An older value of the same kind may be wanted again later.
-            self.tried.retain(|(o, s)| {
-                *o != object || std::mem::discriminant(s) != std::mem::discriminant(&setting)
-            });
-            self.tried.push((object, setting));
+            let kind = |t: &Tried| (t.object, std::mem::discriminant(&t.setting));
+            self.tried.retain(|old| kind(old) != kind(&new));
+            self.tried.push(new);
         }
         self.infos = hal::devices();
     }

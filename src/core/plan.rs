@@ -310,9 +310,26 @@ pub enum Setting {
     Rate(f64),
 }
 
+/// A setting that a device was asked for, and the sample rate it had then.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tried {
+    pub object: u32,
+    pub setting: Setting,
+    pub rate: f64,
+}
+
+impl Tried {
+    /// False if the device is gone, or if it has another rate now: macOS changes the buffer along with
+    /// the rate, so the buffer has to be set again. The rate itself is not fought over with others.
+    pub fn counts(&self, devices: &[DeviceInfo]) -> bool {
+        let device = devices.iter().find(|d| d.object == self.object);
+        device.is_some_and(|d| d.rate == self.rate || matches!(self.setting, Setting::Rate(_)))
+    }
+}
+
 /// The settings to change before the lanes run. Only devices of enabled lanes are touched, and
-/// each setting is tried once per connection: a device that refuses is used as it is.
-pub fn settings(config: &Config, devices: &[DeviceInfo], tried: &[(u32, Setting)]) -> Vec<(u32, Setting)> {
+/// each setting is tried once per connection and rate: a device that refuses is used as it is.
+pub fn settings(config: &Config, devices: &[DeviceInfo], tried: &[Tried]) -> Vec<Tried> {
     let mut result = Vec::new();
     for (index, wanted) in config.devices.iter().enumerate() {
         let used = config.lanes.iter().filter(|l| l.enabled).any(|l| {
@@ -323,9 +340,8 @@ pub fn settings(config: &Config, devices: &[DeviceInfo], tried: &[(u32, Setting)
         let buffer = wanted.buffer.map(|b| b.clamp(info.buffer_range.0, info.buffer_range.1.max(1)));
         let buffer = buffer.filter(|b| *b != info.buffer);
         for setting in rate.map(Setting::Rate).into_iter().chain(buffer.map(Setting::Buffer)) {
-            let entry = (info.object, setting);
-            if !tried.contains(&entry) {
-                result.push(entry);
+            if !tried.iter().any(|t| t.object == info.object && t.setting == setting) {
+                result.push(Tried { object: info.object, setting, rate: info.rate });
             }
         }
     }

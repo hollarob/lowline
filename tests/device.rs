@@ -274,7 +274,7 @@ impl Outside {
 }
 
 /// The delay in frames after which the program returns every sample unchanged, to the last one.
-/// `skip` leaves out the fade-in.
+/// `skip` leaves out the beginning.
 fn exact_delay(signal: &[[f32; 2]], skip: usize) -> usize {
     let sent: Vec<f32> = signal[skip..].iter().map(|x| x[0]).collect();
     let heard: Vec<f32> = signal[skip..].iter().map(|x| x[1]).collect();
@@ -291,13 +291,17 @@ fn exact_delay(signal: &[[f32; 2]], skip: usize) -> usize {
     delay
 }
 
+/// While its clock settles, a USB device may move its inputs against its outputs by one sample: a
+/// Scarlett 18i8 did so in 6 of 10 starts, up to 1.3 s after the start, also with a plain C program.
+const SETTLED: f64 = 2.0;
+
 /// Plays noise for a moment and returns the delay of the program.
 fn check_exact(looped: &Loop) -> usize {
     let mut outside = Outside::start(looped, Signal::Noise(Random(7)));
-    seconds(1.0);
+    seconds(SETTLED + 1.0);
     let signal = outside.take();
     outside.stream.stop();
-    exact_delay(&signal, looped.device.rate as usize / 2)
+    exact_delay(&signal, (SETTLED * looped.device.rate) as usize)
 }
 
 /// Every sample comes back unchanged.
@@ -334,7 +338,8 @@ fn edits(looped: &Loop, times: usize) {
     let mut outside = Outside::start(looped, Signal::Noise(Random(11)));
     let mut random = Random(3);
     let mut signal = Vec::new();
-    seconds(0.5);
+    seconds(SETTLED);
+    outside.take();
     for _ in 0..times {
         let text = match (random.next() * 6.0) as u32 {
             0 => "this is not a configuration".to_string(),
@@ -348,7 +353,7 @@ fn edits(looped: &Loop, times: usize) {
     program.write(&(base.clone() + &lanes(true, true)));
     seconds(1.0);
     signal.extend(outside.take());
-    let delay = exact_delay(&signal, looped.device.rate as usize / 4);
+    let delay = exact_delay(&signal, 0);
     println!(
         "edits: {} frames, {times} changes: the other lane lost nothing in {:.1} s, delay {delay}",
         looped.device.buffer,
@@ -396,6 +401,7 @@ fn rate(looped: &Loop) {
     }
     let before = looped.device.rate;
     let mut program = Program::start(looped);
+    let first = check_exact(looped);
     {
         let _back = Back(looped.device.object, before);
         for rate in [44_100.0, 96_000.0, 48_000.0].into_iter().filter(|r| looped.device.rates.contains(r)) {
@@ -403,6 +409,11 @@ fn rate(looped: &Loop) {
             seconds(2.5);
             let delay = check_exact(&Loop { device, ..*looped });
             println!("rate: {rate} Hz: unchanged after {delay} frames = {:.2} ms", delay as f64 / rate * 1e3);
+            if rate == before {
+                // One start of a USB device differs from the next by up to 12 frames. The next larger
+                // buffer would add at least 32.
+                assert!(delay.abs_diff(first) < 20, "the delay was {first} frames before the changes");
+            }
         }
     }
     seconds(2.5);
