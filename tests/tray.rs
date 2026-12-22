@@ -78,7 +78,7 @@ fn prepare(folder: &PathBuf, device: &str) {
         "[device.main]\nname = \"{device}\"\nbuffer = 16\n\n\
          [[lane]]\nname = \"First\"\ninputs = [\"main:1\", \"main:2\"]\noutputs = [\"main:3\", \"main:4\"]\n\
          [[lane.plugin]]\nid = \"{plugin}\"\n\n\
-         [[lane]]\nname = \"Second\"\nenabled = false\ninputs = [\"main:1\"]\noutputs = [\"main:3\"]\n\
+         [[lane]]\nname = \"Second\"\nenabled = false\ninputs = [\"main:1\", \"main:2\"]\noutputs = [\"main:3\", \"main:4\"]\n\
          [[lane.plugin]]\nid = \"{PLAIN}\"\n"
     );
     std::fs::write(folder.join("config.toml"), config).unwrap();
@@ -253,11 +253,19 @@ impl Script {
             self.wait(0.3);
             self.once("there is still one window", || assert_eq!(windows().len(), 1));
             if round == 0 {
-                self.once("resize it", || {
+                self.once("resize it if it can be", || {
                     let window = &windows()[0];
                     let size = window.contentRectForFrameRect(window.frame()).size;
-                    println!("tray: {} has {} x {}", window.title(), size.width, size.height);
-                    window.setContentSize(NSSize::new(size.width + 120.0, size.height + 80.0));
+                    let can = window.styleMask().contains(NSWindowStyleMask::Resizable);
+                    println!(
+                        "tray: {} has {} x {}, resizable: {can}",
+                        window.title(),
+                        size.width,
+                        size.height
+                    );
+                    if can {
+                        window.setContentSize(NSSize::new(size.width + 120.0, size.height + 80.0));
+                    }
                 });
                 self.wait(0.5);
                 if hold() > 0.0 {
@@ -287,7 +295,7 @@ fn script() -> Vec<Step> {
 
     s.click("Second", "Second", "[x] Second | ");
     s.until("the second lane runs", || line("Second").contains(" ms"));
-    s.window("AULowpass", "window-second");
+    s.window("AUMatrixReverb", "window-without-own-view");
     s.click("Second", "Second", "Second | Off");
     s.once("written", || assert!(config().contains("enabled = false")));
 

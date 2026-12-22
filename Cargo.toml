@@ -59,6 +59,10 @@ opt-level = 1
 opt-level = 3
 
 [[test]]
+name = "effects"
+harness = false
+
+[[test]]
 name = "plugin"
 harness = false
 

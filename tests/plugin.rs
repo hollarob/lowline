@@ -1,55 +1,264 @@
 //! The real SoundID Reference plugin, hosted offline. Needs the installed plugin and a saved state:
-//! `cargo test --release --test plugin -- --ignored --nocapture`
+//! `cargo test --release --test plugin -- --ignored`
 
 #![cfg(target_os = "macos")]
 
 mod common;
 
-use common::{Random, sine};
+use common::host::*;
+use common::sine;
+use common::window::{has_window_server, window};
 use lowline::core::config::PluginId;
 use lowline::core::graph::Processor;
+use lowline::core::link::Side;
 use lowline::core::util::Planar;
 use lowline::mac::au::{Format, Instance, state_owner};
-use objc2_audio_toolbox::*;
-use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
-use std::ptr::NonNull;
-use std::sync::mpsc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
 const RATE: f64 = 48_000.0;
+/// Frames until a new instance has settled.
+const SETTLE: usize = 16_000;
 
-fn open(id: PluginId) -> Instance {
-    let (send, receive) = mpsc::channel();
-    Instance::open(id, Box::new(move |result| send.send(result).unwrap()));
-    receive.recv().unwrap().unwrap()
-}
-
-fn run_loop(seconds: f64) {
-    // SAFETY: the mode is a constant.
-    CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, seconds, false);
-}
-
-/// Runs `blocks` blocks of the test signal and returns the left output.
-fn play(processor: &mut dyn Processor, frames: usize, blocks: usize) -> Vec<f32> {
-    let (mut input, mut output) = (Planar::new(2, frames), Planar::new(2, frames));
-    let mut heard = Vec::new();
-    let mut random = Random(1);
-    for _ in 0..blocks {
-        for i in 0..frames {
-            let x = (random.next() - 0.5) as f32 * 0.5;
-            (input.ch_mut(0)[i], input.ch_mut(1)[i]) = (x, x);
-        }
-        assert!(processor.process(&input, &mut output, frames), "the plugin reports an error");
-        heard.extend_from_slice(output.ch(0));
+/// Not normal test functions, because plugins want the main thread.
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    if let [_, flag, state, output] = arguments.as_slice()
+        && flag == RESTARTED
+    {
+        return restarted(state, output);
     }
-    heard
+    if !arguments.iter().any(|a| a == "--ignored" || a == "--include-ignored") {
+        println!("plugin test ... ignored, needs SoundID Reference and a saved state (--ignored runs it)");
+        return;
+    }
+    let mut tests: Vec<(&str, fn())> = vec![
+        ("state", states),
+        ("restart", state_survives_a_restart),
+        ("blocks", rates_and_block_sizes),
+        ("latency", latency_is_the_measured_delay),
+        ("bypass", bypass_is_exact_and_smooth),
+        ("memory", unloading_frees_everything),
+        ("time", time_per_block),
+    ];
+    if has_window_server() {
+        tests.push(("editor", windows));
+    }
+    run(&tests);
 }
 
-/// Difference of two signals in dB relative to the second one.
-fn difference(a: &[f32], b: &[f32]) -> f64 {
-    let power = |x: &mut dyn Iterator<Item = f32>| x.map(|x| f64::from(x * x)).sum::<f64>();
-    let error = power(&mut a.iter().zip(b).map(|(a, b)| a - b));
-    10.0 * (error / power(&mut b.iter().copied())).max(1e-20).log10()
+fn saved() -> (PluginId, Vec<u8>) {
+    let path = std::env::var("LOWLINE_TEST_STATE")
+        .unwrap_or_else(|_| "presets-local/soundid-from-audio-hijack.aupreset.plist".into());
+    let state = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    (state_owner(&state).unwrap(), state)
+}
+
+/// The plugin as a lane loads it.
+fn load() -> Instance {
+    let (id, state) = saved();
+    let plugin = open(id);
+    plugin.set_state(&state).unwrap();
+    plugin
+}
+
+fn format(frames: usize) -> Format {
+    stereo(RATE, frames)
+}
+
+/// Two seconds of noise, the same on both channels.
+fn signal() -> Signal {
+    let channel = noise(1, 96_000, 0.25).remove(0);
+    vec![channel.clone(), channel]
+}
+
+/// What the left channel sounds like after the plugin has settled.
+fn play(processor: &mut dyn Processor, frames: usize) -> Vec<f32> {
+    render(processor, &signal(), 2, &[frames])[0].split_off(SETTLE)
+}
+
+fn states() {
+    let (id, state) = saved();
+    let begin = Instant::now();
+    let mut plugin = open(id);
+    let mut processor = plugin.prepare(format(16)).unwrap();
+    plugin.set_state(&state).unwrap();
+    println!("loaded after {:.2} s, state {} bytes", begin.elapsed().as_secs_f64(), state.len());
+
+    // The first second counts: a lane starts right after its state was set.
+    let early = play(processor.as_mut(), 16);
+    run_loop(6.0);
+    let late = play(processor.as_mut(), 16);
+    let level = 10.0 * (late.iter().map(|x| f64::from(x * x)).sum::<f64>() / late.len() as f64).log10();
+    println!("output {level:.1} dBFS");
+    assert!(level > -60.0, "silent");
+    assert!(late.iter().all(|x| x.is_finite() && x.abs() < 2.0));
+    let settling = difference(&early, &late);
+    println!("difference between the first second and later: {settling:.1} dB");
+    assert!(settling < -40.0, "the plugin is not ready when the lane starts");
+
+    // A second instance gets other settings, so that a state without effect would be noticed.
+    let mut second = open(id);
+    let mut other = second.prepare(format(16)).unwrap();
+    let parameters = parameters(&second);
+    for (parameter, minimum, maximum, value) in &parameters {
+        set(&second, *parameter, if value - minimum > maximum - value { *minimum } else { *maximum });
+    }
+    run_loop(3.0);
+    let changed = play(other.as_mut(), 16);
+    let effect = difference(&changed, &late);
+    println!("difference with {} parameters changed: {effect:.1} dB", parameters.len());
+    assert!(effect > -40.0, "the parameters have no effect, so this test proves nothing");
+
+    // Its state survives a round trip through a third one, which gets it before it is prepared,
+    // as in a lane. And the original state undoes the changes.
+    let saved = second.state().unwrap();
+    assert_eq!(state_owner(&saved).unwrap(), id);
+    let mut third = open(id);
+    third.set_state(&saved).unwrap();
+    let mut copy = third.prepare(format(16)).unwrap();
+    second.set_state(&state).unwrap();
+    run_loop(3.0);
+    let round_trip = difference(&play(copy.as_mut(), 16), &changed);
+    println!("difference after a round trip of that state ({} bytes): {round_trip:.1} dB", saved.len());
+    assert!(round_trip < -60.0);
+    let restored = difference(&play(other.as_mut(), 16), &late);
+    println!("difference after going back to the saved state: {restored:.1} dB");
+    assert!(restored < -60.0);
+}
+
+const RESTARTED: &str = "--restarted";
+
+/// The part of the next test that runs in a process of its own.
+fn restarted(state: &str, output: &str) {
+    let state = std::fs::read(state).unwrap();
+    let mut plugin = open(state_owner(&state).unwrap());
+    plugin.set_state(&state).unwrap();
+    let heard = play(plugin.prepare(format(16)).unwrap().as_mut(), 16);
+    std::fs::write(output, heard.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+}
+
+fn state_survives_a_restart() {
+    let mut plugin = load();
+    let wanted = play(plugin.prepare(format(16)).unwrap().as_mut(), 16);
+    let folder = std::env::temp_dir().join(format!("lowline-test-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let (state, output) = (folder.join("state"), folder.join("output"));
+    std::fs::write(&state, plugin.state().unwrap()).unwrap();
+    let program = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(program).arg(RESTARTED).args([&state, &output]).status();
+    let heard = std::fs::read(&output);
+    // The state is personal, so it goes away in any case.
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(status.unwrap().success());
+    let heard = heard.unwrap();
+    let heard: Vec<f32> = heard.as_chunks().0.iter().map(|x| f32::from_le_bytes(*x)).collect();
+    let error = difference(&heard, &wanted);
+    println!("difference after a restart of the program: {error:.1} dB");
+    assert!(error < -60.0);
+}
+
+/// Compares with the wanted sound, at once and until it is the same. At rates other than 48 kHz, SoundID
+/// starts with a rough version of its filter and has the exact one some hundredths of a second after the
+/// first sound.
+fn settles(processor: &mut dyn Processor, sizes: &[usize], wanted: &[f32], what: &str) {
+    let mut error = || difference(&render(processor, &signal(), 2, sizes)[0][SETTLE..], wanted);
+    let first = error();
+    let begin = Instant::now();
+    let mut last = first;
+    while last > -100.0 && begin.elapsed().as_secs() < 10 {
+        run_loop(0.01);
+        last = error();
+    }
+    let time = begin.elapsed().as_secs_f64();
+    println!("{what}, blocks {sizes:?}: {first:.0} dB off at first, {last:.0} dB after {time:.2} s");
+    assert!(first < -35.0 && last < -100.0);
+}
+
+fn rates_and_block_sizes() {
+    let mut plugin = load();
+    for rate in [44_100.0, 48_000.0, 96_000.0, 48_000.0] {
+        // An instance that has its exact filter. It asks for it when it gets the first sound.
+        let mut exact = load();
+        let mut processor = exact.prepare(stereo(rate, 512)).unwrap();
+        play(processor.as_mut(), 512);
+        run_loop(1.0);
+        let wanted = play(processor.as_mut(), 512);
+        run_loop(0.5);
+        assert!(difference(&play(processor.as_mut(), 512), &wanted) < -100.0, "it still changes");
+        assert!(wanted.iter().any(|x| x.abs() > 0.01), "silent at {rate} Hz");
+
+        let mut new = load();
+        let mut processor = new.prepare(stereo(rate, 512)).unwrap();
+        settles(processor.as_mut(), &[512], &wanted, &format!("new at {rate} Hz"));
+        for (frames, sizes) in [
+            (15, &[15][..]),
+            (16, &[16]),
+            (64, &[64]),
+            (512, &[512]),
+            (4096, &[4096]),
+            (512, &[512, 15, 1, 16, 511, 64]),
+        ] {
+            let mut processor = plugin.prepare(stereo(rate, frames)).unwrap();
+            settles(processor.as_mut(), sizes, &wanted, &format!("{rate} Hz"));
+        }
+    }
+}
+
+fn latency_is_the_measured_delay() {
+    let mut plugin = load();
+    for rate in [44_100.0, 48_000.0, 96_000.0] {
+        let mut processor = plugin.prepare(stereo(rate, 16)).unwrap();
+        let mut click = vec![vec![0.0; 96_000]; 2];
+        click.iter_mut().for_each(|c| c[48_000] = 0.25);
+        let heard = render(processor.as_mut(), &click, 2, &[16]);
+        let (measured, reported) = (peak(&heard[0]) as f64 - 48_000.0, plugin.latency() * rate);
+        println!("{rate} Hz: reports {reported:.1} frames, measured {measured}");
+        assert!((measured - reported).abs() <= 2.0);
+    }
+}
+
+fn bypass_is_exact_and_smooth() {
+    let mut plugin = load();
+    let processor = plugin.prepare(format(16)).unwrap();
+    let mut rig = Rig::new(Side { rate: RATE, frames: 16 }, 2, vec![(processor, 2)], false);
+    let mut heard = Vec::new();
+    for (part, bypass) in [false, true, false, true].into_iter().enumerate() {
+        rig.bypass[0].store(bypass, Relaxed);
+        let tone: Vec<f32> = (0..48_000).map(|i| sine(100.0, RATE, (part * 48_000 + i) as u64)).collect();
+        let output = rig.play(&[tone.clone(), tone.clone()]).remove(0);
+        let same = output[480..].iter().zip(&tone[480..]).all(|(a, b)| a.to_bits() == b.to_bits());
+        assert_eq!(same, bypass);
+        heard.extend(output);
+    }
+    let steps = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+    let (all, tone) = (steps(&heard[SETTLE..]), steps(&heard[SETTLE..48_000]));
+    println!("largest step while switching {all:.4}, in the tone itself {tone:.4}");
+    assert!(all < 0.014);
+    assert_eq!(rig.stats.plugin_errors.load(Relaxed), 0);
+}
+
+fn unloading_frees_everything() {
+    let round = || {
+        let mut plugin = load();
+        play(plugin.prepare(format(16)).unwrap().as_mut(), 16);
+        assert!(plugin.state().unwrap().len() > 1_000_000);
+        run_loop(0.1);
+        plugin
+    };
+    // What an instance needs that is not freed.
+    drop(round());
+    let before = allocated().0;
+    let kept: Vec<Instance> = (0..5).map(|_| round()).collect();
+    let size = (allocated().0 - before) as f64 / 5.0;
+    drop(kept);
+    let growth = growth(5, 20, || drop(round()));
+    println!("an instance has {size} bytes; more per load: {growth:?}");
+    // SoundID itself leaves about 45 KB behind.
+    assert!(growth.bytes < size / 10.0, "memory grows with every load");
+    // The footprint goes up and down by some 50 MB in all. With an instance left behind per load it would grow by
+    // several hundred.
+    assert!(growth.footprint < 1e7);
 }
 
 /// Times `process` on a real-time thread that wakes up for every block, as a device callback does.
@@ -104,106 +313,20 @@ fn timing(processor: &mut dyn Processor, frames: usize) {
     assert!(average < block / 4.0, "too slow for a lane");
 }
 
-/// Number, minimum, maximum and current value of all parameters.
-fn parameters(plugin: &Instance) -> Vec<(u32, f32, f32, f32)> {
-    let (scope, mut list) = (kAudioUnitScope_Global, [0u32; 64]);
-    let mut size = size_of_val(&list) as u32;
-    // SAFETY: the buffers have the sizes that are passed along.
-    unsafe {
-        let (data, bytes) = (NonNull::from(&mut list).cast(), NonNull::from(&mut size));
-        AudioUnitGetProperty(plugin.unit(), kAudioUnitProperty_ParameterList, scope, 0, data, bytes);
-        let known = list[..size as usize / 4].iter();
-        known
-            .map(|id| {
-                let mut info = std::mem::zeroed::<AudioUnitParameterInfo>();
-                let mut size = size_of::<AudioUnitParameterInfo>() as u32;
-                let (data, bytes) = (NonNull::from(&mut info).cast(), NonNull::from(&mut size));
-                AudioUnitGetProperty(
-                    plugin.unit(),
-                    kAudioUnitProperty_ParameterInfo,
-                    scope,
-                    *id,
-                    data,
-                    bytes,
-                );
-                let mut value = 0.0;
-                AudioUnitGetParameter(plugin.unit(), *id, scope, 0, NonNull::from(&mut value));
-                (*id, info.minValue, info.maxValue, value)
-            })
-            .collect()
-    }
-}
-
-/// Not a normal test function, because plugins want the main thread.
-fn main() {
-    if !std::env::args().any(|a| a == "--ignored" || a == "--include-ignored") {
-        println!("plugin test ... ignored, needs SoundID Reference and a saved state (--ignored runs it)");
-        return;
-    }
-    let path = std::env::var("LOWLINE_TEST_STATE")
-        .unwrap_or_else(|_| "presets-local/soundid-from-audio-hijack.aupreset.plist".into());
-    let state = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let id = state_owner(&state).unwrap();
-    let format = |frames| Format { rate: RATE, channels_in: 2, channels_out: 2, frames };
-
-    let begin = Instant::now();
-    let mut plugin = open(id);
-    let mut processor = plugin.prepare(format(16)).unwrap();
-    plugin.set_state(&state).unwrap();
-    println!("loaded after {:.2} s, state {} bytes", begin.elapsed().as_secs_f64(), state.len());
-
-    // The first second counts: a lane starts right after its state was set.
-    let settle = 1000;
-    let early = play(processor.as_mut(), 16, 6000);
-    run_loop(6.0);
-    let late = play(processor.as_mut(), 16, 6000);
-    let level = 10.0 * (late.iter().map(|x| f64::from(x * x)).sum::<f64>() / late.len() as f64).log10();
-    println!("output {level:.1} dBFS, latency {:.3} ms", plugin.latency() * 1e3);
-    assert!(level > -60.0, "silent");
-    assert!(late.iter().all(|x| x.is_finite() && x.abs() < 2.0));
-    let settling = difference(&early[settle * 16..], &late[settle * 16..]);
-    println!("difference between the first second and later: {settling:.1} dB");
-    assert!(settling < -40.0, "the plugin is not ready when the lane starts");
-
-    // A second instance gets other settings, so that a state without effect would be noticed.
-    let mut second = open(id);
-    let mut other = second.prepare(format(16)).unwrap();
-    let parameters = parameters(&second);
-    for (parameter, minimum, maximum, value) in &parameters {
-        let far = if value - minimum > maximum - value { *minimum } else { *maximum };
-        // SAFETY: a parameter that the plugin has listed.
-        unsafe { AudioUnitSetParameter(second.unit(), *parameter, kAudioUnitScope_Global, 0, far, 0) };
-    }
-    run_loop(3.0);
-    let changed = play(other.as_mut(), 16, 6000);
-    let effect = difference(&changed[settle * 16..], &late[settle * 16..]);
-    println!("difference with {} parameters changed: {effect:.1} dB", parameters.len());
-    assert!(effect > -40.0, "the parameters have no effect, so this test proves nothing");
-
-    // Its state survives a round trip through a third one, which gets it before it is prepared,
-    // as in a lane. And the original state undoes the changes.
-    let saved = second.state().unwrap();
-    assert_eq!(state_owner(&saved).unwrap(), id);
-    let mut third = open(id);
-    third.set_state(&saved).unwrap();
-    let mut copy = third.prepare(format(16)).unwrap();
-    second.set_state(&state).unwrap();
-    run_loop(3.0);
-    let copied = play(copy.as_mut(), 16, 6000);
-    let round_trip = difference(&copied[settle * 16..], &changed[settle * 16..]);
-    println!("difference after a round trip of that state ({} bytes): {round_trip:.1} dB", saved.len());
-    assert!(round_trip < -60.0);
-    let restored = play(other.as_mut(), 16, 6000);
-    let restored = difference(&restored[settle * 16..], &late[settle * 16..]);
-    println!("difference after going back to the saved state: {restored:.1} dB");
-    assert!(restored < -60.0);
-    drop((copy, third, other, second));
-
+fn time_per_block() {
+    let mut plugin = load();
     for frames in [16, 32] {
-        drop(processor);
-        processor = plugin.prepare(format(frames)).unwrap();
+        let mut processor = plugin.prepare(format(frames)).unwrap();
         run_loop(1.0);
         std::thread::scope(|scope| scope.spawn(|| timing(processor.as_mut(), frames)).join()).unwrap();
     }
-    println!("plugin test ... ok");
+}
+
+fn windows() {
+    let mut plugin = load();
+    let mut processor = plugin.prepare(format(16)).unwrap();
+    for _ in 0..3 {
+        assert!(window(&plugin, false), "SoundID has a view of its own");
+        play(processor.as_mut(), 16);
+    }
 }

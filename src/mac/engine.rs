@@ -2,7 +2,7 @@
 
 use super::app::{self, App};
 use super::au::{self, Format, Instance};
-use super::editor::{Editor, request_view};
+use super::editor::{self, Editor, generic_view, request_view};
 use super::events;
 use super::hal::{self, Listener};
 use super::permission::{self, Permission};
@@ -620,17 +620,18 @@ impl Engine {
         });
     }
 
-    fn show_editor(&mut self, key: &SlotKey, ticket: u64, view: objc2::rc::Retained<objc2_app_kit::NSView>) {
+    fn show_editor(&mut self, key: &SlotKey, ticket: u64, view: Option<editor::PluginView>) {
         let Some(plugin) = self.plugins.get_mut(key).filter(|p| p.ticket == ticket) else { return };
         let Loading::Ready { editor, instance } = &mut plugin.loading else { return };
         if editor.is_some() {
             return;
         }
+        let Some(view) = view.or_else(|| generic_view(instance)) else { return };
         // What could not be written last time is still to be written. A plugin that does not give its
         // state now is saved in any case.
         plugin.saved.get_or_insert_with(|| instance.state().unwrap_or_default());
         let (title, closed) = (format!("{}: {}", key.0, instance.name()), key.clone());
-        *editor = Editor::show(&view, &title, move || {
+        *editor = Editor::show(view, &title, move || {
             let key = closed.clone();
             app::with(move |app| {
                 app.engine.editor_closed(&key);

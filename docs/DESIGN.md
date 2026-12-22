@@ -17,7 +17,13 @@ Target: macOS 14.2 or later, Apple Silicon, Rust stable. Not for the App Store.
   block of 16 frames on average, 200 us at most (deadline 333 us) on a real-time thread, no deadline missed.
   It loads in 0.2 to 1.8 s. Its state (`ClassInfo`) is 2 to 3 MB and works at once, also when it is set before
   the plugin is initialised. See `spikes/au_bench.c` and `tests/plugin.rs`.
+- SoundID at 44.1 and 96 kHz: a new instance starts with a rough filter (38 to 48 dB below the signal off) and has the
+  exact one 0.02 s after the first sound. It delays by 0 to 1 frames and reports 0 to 2. Each load leaves about 45 KB in
+  500 blocks behind, of 48 MB; Apple's effects leave nothing, so this is the plugin.
+- Rendering with Apple's effects allocates no memory, neither in our code nor in theirs (`tests/effects.rs`).
 - Loading a state makes SoundID write to its own shared files (settings, target presets), in every host.
+  Sometimes it then reads a half-written file ("parse error" in its log), and in a few of these cases the new instance
+  sounds wrong for good (18 dB below the signal off). Neither the plugin nor Lowline reports that. Open.
 
 ## Signal model
 
@@ -93,6 +99,12 @@ still called. Lowline runs all the time, so it tells CoreAudio that the Mac may 
   changed, always only while the window is open. Nothing else changes the settings, and reading 3 MB of state every
   minute would be waste. A state that the plugin does not accept makes the lane fail and is never overwritten. Write to a temporary file, then rename. The previous version is kept once.
 - The window comes from `kAudioUnitProperty_CocoaUI` or `kAudioUnitProperty_RequestViewController`; without one, the generic Apple view. It opens on request only.
+- A plugin only gets a state that names it as its owner, and only channels that it lists, if it has a list: not
+  every plugin refuses others by itself.
+- Whenever a lane starts, its plugins are reset, so that no echo from the last time is heard. Starting a plugin does
+  not do that (AUDynamicsProcessor keeps its gain).
+- A bypassed plugin goes on working and its output is thrown away. If it rested, it would continue with old sound when it
+  is switched on again, and Apple advises against a reset in a callback. So a bypass saves no computing time.
 - If a plugin is missing or fails, the lane is **silent**, not bypassed: the unprocessed signal can be much louder.
   "Bypass" is a deliberate action in the menu.
 - Lanes that are off have no plugins loaded.

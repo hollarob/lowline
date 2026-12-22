@@ -130,8 +130,11 @@ impl Lane {
         let mut channels = self.sources.len();
         for slot in &mut self.chain {
             slot.active.set(!slot.bypass.load(Relaxed));
+            // Also while it is bypassed. A plugin that rests would go on with the sound it still holds
+            // when it is switched on again, for example the echoes of a delay.
+            let works = slot.processor.process(&self.current, &mut self.next, frames);
             if !slot.active.is_closed() {
-                if !slot.processor.process(&self.current, &mut self.next, frames) {
+                if !works {
                     self.stats.plugin_errors.fetch_add(1, Relaxed);
                     self.next.clear(frames);
                 }

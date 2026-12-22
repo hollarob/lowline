@@ -1,6 +1,13 @@
 //! Simulated device clocks and signal analysis.
 #![allow(dead_code)]
 
+#[cfg(target_os = "macos")]
+pub mod fake;
+#[cfg(target_os = "macos")]
+pub mod host;
+#[cfg(target_os = "macos")]
+pub mod window;
+
 use std::f64::consts::TAU;
 
 /// A small deterministic random number generator (xorshift).
