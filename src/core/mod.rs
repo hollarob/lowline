@@ -2,6 +2,7 @@ pub mod build;
 pub mod config;
 pub mod graph;
 pub mod link;
+pub mod menu;
 pub mod plan;
 pub mod stats;
 pub mod store;

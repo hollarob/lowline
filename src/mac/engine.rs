@@ -1,14 +1,16 @@
 //! Brings what runs in line with the configuration and the devices. Lives on the main thread.
 
-use super::au::{Format, Instance};
+use super::app::{self, App};
+use super::au::{self, Format, Instance};
 use super::editor::{Editor, request_view};
+use super::events;
 use super::hal::{self, Listener};
 use super::permission::{self, Permission};
 use super::stream::Stream;
-use super::{app, events};
 use crate::core::build::{self, Stage};
 use crate::core::config::{Config, Edit, PluginId};
 use crate::core::link::Side;
+use crate::core::menu::{DeviceView, LaneView, PluginView, Problem, View};
 use crate::core::plan::*;
 use crate::core::stats::{DeviceStats, LaneStats};
 use crate::core::store::{self, Home};
@@ -29,7 +31,7 @@ enum Loading {
     Pending,
     // The window must go before the plugin does.
     Ready { editor: Option<Editor>, instance: Instance },
-    Failed(String),
+    Failed(Reason),
 }
 
 struct Plugin {
@@ -56,23 +58,14 @@ struct RunningLane {
     stats: Arc<LaneStats>,
 }
 
-/// For the menu and the command line.
-#[derive(Clone, Debug, PartialEq)]
-pub enum LaneState {
-    Off,
-    Waiting(String),
-    Failed(String),
-    Running { milliseconds: f64, load: f32, faults: u64, missing: Vec<String> },
-}
-
 pub struct Engine {
     home: Home,
     config: Config,
     config_text: Option<String>,
     /// What is wrong with the file; the last good configuration goes on.
-    pub config_error: Option<String>,
+    pub config_error: Option<Problem>,
     /// Other problems, by topic.
-    pub problems: BTreeMap<&'static str, String>,
+    pub problems: BTreeMap<&'static str, Problem>,
     /// All lanes are off after repeated crashes, until the user switches one on.
     pub paused: bool,
     asleep: bool,
@@ -80,7 +73,7 @@ pub struct Engine {
     infos: Vec<DeviceInfo>,
     devices: Vec<RunningDevice>,
     lanes: Vec<RunningLane>,
-    failures: BTreeMap<String, String>,
+    failures: BTreeMap<String, Reason>,
     plugins: BTreeMap<SlotKey, Plugin>,
     tried: Vec<(u32, Setting)>,
     system_listener: Option<Listener>,
@@ -117,14 +110,6 @@ impl Engine {
         }
     }
 
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
-    pub fn is_running(&self) -> bool {
-        !self.lanes.is_empty()
-    }
-
     fn number(&mut self) -> u64 {
         self.next += 2; // A lane uses two node numbers.
         self.next
@@ -137,7 +122,10 @@ impl Engine {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => {
-                self.config_error = Some(format!("config.toml: {e}"));
+                let text = "The file cannot be read";
+                self.config_error = Some(Problem::new("config.toml", text, e.to_string()));
+                // So that the error goes when the file is back, also with the same content.
+                self.config_text = None;
                 return;
             }
         };
@@ -148,8 +136,12 @@ impl Engine {
             Ok(config) => {
                 self.config = config;
                 self.config_error = None;
+                self.problems.remove("config");
             }
-            Err(error) => self.config_error = Some(format!("config.toml, {error}")),
+            Err(e) => {
+                let title = format!("config.toml, line {}", e.line);
+                self.config_error = Some(Problem::new(title, e.message, ""));
+            }
         }
         self.config_text = Some(text);
     }
@@ -171,7 +163,8 @@ impl Engine {
                 self.problems.remove("config");
             }
             Err(e) => {
-                self.problems.insert("config", format!("not written to config.toml: {e}"));
+                let text = "config.toml stays as it was, so the change is lost when Lowline quits.";
+                self.problems.insert("config", Problem::new("The change is not saved", text, e));
             }
         }
         self.reconcile();
@@ -216,7 +209,8 @@ impl Engine {
             // Another program may keep the Mac awake while it plays; this one runs all the time and
             // must not. Without this, macOS would not sleep as long as a lane runs.
             if let Err(e) = hal::allow_sleep() {
-                self.problems.insert("sleep", e);
+                let text = "macOS keeps it awake as long as a lane runs.";
+                self.problems.insert("sleep", Problem::new("The Mac does not sleep by itself", text, e));
             }
             self.system_listener = Some(Listener::system());
         }
@@ -231,7 +225,12 @@ impl Engine {
     }
 
     fn change_settings(&mut self) {
+        let tried = self.tried.len();
         self.tried.retain(|(object, _)| self.infos.iter().any(|d| d.object == *object));
+        if self.tried.len() < tried {
+            // A device has gone, and with it what it refused.
+            self.problems.remove("setting");
+        }
         if self.paused {
             return;
         }
@@ -242,7 +241,13 @@ impl Engine {
         self.problems.remove("setting");
         for (object, setting) in wanted {
             if let Err(e) = hal::apply(object, &setting) {
-                self.problems.insert("setting", e);
+                let device = self.device_name(|d| d.object == object);
+                let title = match setting {
+                    Setting::Buffer(frames) => format!("{device} refuses {frames} frames"),
+                    Setting::Rate(rate) => format!("{device} refuses {} kHz", rate / 1000.0),
+                };
+                let problem = Problem::new(title, "It goes on with its current setting.", e);
+                self.problems.insert("setting", problem);
             }
             // An older value of the same kind may be wanted again later.
             self.tried.retain(|(o, s)| {
@@ -254,14 +259,14 @@ impl Engine {
     }
 
     /// The last conditions for a lane: the permission and its plugins.
-    fn is_ready(&mut self, lane: &str, spec: &LaneSpec) -> Result<(), String> {
+    fn is_ready(&mut self, lane: &str, spec: &LaneSpec) -> Result<(), Reason> {
         match permission::state() {
             Permission::Granted => {}
             Permission::Open => {
                 permission::request();
-                return Err("waiting for the microphone permission".into());
+                return Err(Reason::AccessOpen);
             }
-            Permission::Denied => return Err("no microphone permission (System Settings, Privacy)".into()),
+            Permission::Denied => return Err(Reason::AccessDenied),
         }
         for (slot, plugin) in spec.plugins.iter().enumerate() {
             self.load(&(lane.to_string(), slot), plugin.id)?;
@@ -351,11 +356,14 @@ impl Engine {
     fn start_what_is_missing(&mut self, plan: &Plan) -> bool {
         let changes = self.changes(plan);
         self.failures.clear();
-        let mut broken: Vec<(String, String)> = Vec::new();
+        let mut broken: Vec<(String, Reason)> = Vec::new();
         for spec in changes.start_devices {
             match Stream::start(&spec) {
                 Ok(stream) => self.devices.push(RunningDevice { spec, stream, seen: u64::MAX }),
-                Err(error) => broken.push((spec.uid.clone(), error)),
+                Err(error) => {
+                    let device = self.device_name(|d| d.uid == spec.uid);
+                    broken.push((spec.uid.clone(), Reason::DeviceFailed(device, error)));
+                }
             }
         }
         for (name, spec) in changes.start_lanes {
@@ -378,7 +386,7 @@ impl Engine {
         !broken.is_empty()
     }
 
-    fn start_lane(&mut self, name: &str, spec: LaneSpec) -> Result<(), String> {
+    fn start_lane(&mut self, name: &str, spec: LaneSpec) -> Result<(), Reason> {
         let side = |uid: &str| {
             let device = self.devices.iter().find(|d| d.spec.uid == uid)?;
             Some(Side { rate: device.spec.rate, frames: device.spec.buffer as usize })
@@ -396,7 +404,9 @@ impl Engine {
                 channels_out: plugin.channels_out,
                 frames: clock.frames,
             };
-            stages.push((instance.prepare(format)?, bypass.clone()));
+            let processor = instance.prepare(format);
+            let processor = processor.map_err(|e| Reason::PluginRefuses(instance.name().to_string(), e))?;
+            stages.push((processor, bypass.clone()));
         }
         let stats = Arc::new(LaneStats::default());
         let sides: Vec<(String, Side)> = self
@@ -507,7 +517,7 @@ impl Engine {
         }
     }
 
-    fn load(&mut self, key: &SlotKey, id: PluginId) -> Result<(), String> {
+    fn load(&mut self, key: &SlotKey, id: PluginId) -> Result<(), Reason> {
         if !self.plugins.contains_key(key) {
             let ticket = self.number();
             let bypass =
@@ -545,35 +555,42 @@ impl Engine {
         }
         match self.plugins.get(key).map(|p| &p.loading) {
             Some(Loading::Ready { .. }) => Ok(()),
-            Some(Loading::Failed(error)) => Err(error.clone()),
-            _ => Err("the plugin is loading".into()),
+            Some(Loading::Failed(reason)) => Err(reason.clone()),
+            _ => Err(Reason::PluginLoading),
         }
     }
 
     pub fn plugin_loaded(&mut self, key: &SlotKey, ticket: u64, result: Result<Instance, String>) {
         let Some(plugin) = self.plugins.get_mut(key).filter(|p| p.ticket == ticket) else { return };
+        let ready = result.map_err(|error| match au::list().into_iter().find(|p| p.id == plugin.id) {
+            // Without the manufacturer, as in `Instance::name`.
+            Some(p) => {
+                let name = p.name.split_once(": ").map_or(p.name.as_str(), |(_, name)| name);
+                Reason::PluginFailed(name.to_string(), error)
+            }
+            None => Reason::PluginMissing(plugin.id),
+        });
         // A plugin with a state that it does not accept would run with the wrong settings, and
         // its next state would replace the good one on disk. So it counts as failed.
         let path = self.home.plugin_state(&key.0, key.1);
-        let ready = result.and_then(|instance| {
-            match std::fs::read(&path) {
-                Ok(state) => instance.set_state(&state)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("{}: {e}", path.display())),
+        let ready = ready.and_then(|instance| {
+            let restored = match std::fs::read(&path) {
+                Ok(state) => instance.set_state(&state),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            };
+            match restored {
+                Ok(()) => Ok(instance),
+                Err(detail) => {
+                    let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    Err(Reason::SettingsRejected { plugin: instance.name().to_string(), file, detail })
+                }
             }
-            Ok(instance)
         });
         plugin.loading = match ready {
             Ok(instance) => Loading::Ready { editor: None, instance },
-            Err(error) => Loading::Failed(error),
+            Err(reason) => Loading::Failed(reason),
         };
-    }
-
-    pub fn plugin_name(&self, key: &SlotKey) -> Option<String> {
-        match &self.plugins.get(key)?.loading {
-            Loading::Ready { instance, .. } => Some(instance.name().to_string()),
-            _ => None,
-        }
     }
 
     pub fn open_editor(&mut self, key: &SlotKey) {
@@ -602,11 +619,14 @@ impl Engine {
         let (title, closed) = (format!("{}: {}", key.0, instance.name()), key.clone());
         *editor = Editor::show(&view, &title, move || {
             let key = closed.clone();
-            app::with(move |app| app.engine.editor_closed(&key));
+            app::with(move |app| {
+                app.engine.editor_closed(&key);
+                app.show();
+            });
         });
         if !self.saving {
             self.saving = true;
-            events::on_main_after(SAVE_EVERY, || app::with(|app| app.engine.save_open()));
+            events::on_main_after(SAVE_EVERY, || app::with(App::save_open));
         }
     }
 
@@ -620,14 +640,14 @@ impl Engine {
     }
 
     /// Runs every minute as long as a plugin window is open.
-    fn save_open(&mut self) {
+    pub fn save_open(&mut self) {
         let is_open = |p: &Plugin| matches!(&p.loading, Loading::Ready { editor: Some(_), .. });
         let open: Vec<SlotKey> =
             self.plugins.iter().filter(|(_, p)| is_open(p)).map(|(key, _)| key.clone()).collect();
         open.iter().for_each(|key| self.save(key));
         self.saving = !open.is_empty();
         if self.saving {
-            events::on_main_after(SAVE_EVERY, || app::with(|app| app.engine.save_open()));
+            events::on_main_after(SAVE_EVERY, || app::with(App::save_open));
         }
     }
 
@@ -646,7 +666,11 @@ impl Engine {
         });
         match result {
             Ok(()) => self.problems.remove("plugin"),
-            Err(e) => self.problems.insert("plugin", e),
+            Err(e) => {
+                let title = format!("{} is not saved", instance.name());
+                let text = "Its settings cannot be written. Check the free space on the disk.";
+                self.problems.insert("plugin", Problem::new(title, text, e))
+            }
         };
     }
 
@@ -661,16 +685,13 @@ impl Engine {
     }
 
     fn state(&self, name: &str, wanted: &Wanted) -> LaneState {
-        if let Some(error) = self.failures.get(name) {
-            return LaneState::Failed(error.clone());
-        }
         let missing = match wanted {
             Wanted::Off => return LaneState::Off,
             Wanted::Waiting(reason) => return LaneState::Waiting(reason.clone()),
             Wanted::Run(_, missing) => missing.clone(),
         };
         let Some(lane) = self.lanes.iter().find(|l| l.name == name) else {
-            return LaneState::Waiting("starting".into());
+            return LaneState::Waiting(Reason::Starting);
         };
         let plugins = self.plugins.iter().filter(|(key, p)| key.0 == name && !p.bypass.load(Relaxed));
         let delay: f64 = plugins
@@ -681,7 +702,7 @@ impl Engine {
             .sum();
         let seconds = build::latency(&lane.spec, &self.infos).unwrap_or(0.0) + delay;
         let device = self.device_stats(&lane.spec.clock);
-        let overloads = device.map_or(0, |d| d.overloads.load(Relaxed) + d.bad_layout.load(Relaxed));
+        let overloads = device.map_or(0, DeviceStats::faults);
         LaneState::Running {
             milliseconds: seconds * 1000.0,
             load: lane.stats.load.average(),
@@ -690,19 +711,52 @@ impl Engine {
         }
     }
 
-    pub fn reset_counters(&self, name: &str) {
-        if let Some(lane) = self.lanes.iter().find(|l| l.name == name) {
-            lane.stats.reset();
-            if let Some(device) = self.device_stats(&lane.spec.clock) {
-                device.reset();
-            }
+    pub fn reset_counters(&self) {
+        self.lanes.iter().for_each(|lane| lane.stats.reset());
+        self.devices.iter().for_each(|device| device.stream.stats().reset());
+    }
+
+    fn device_name(&self, is_it: impl Fn(&DeviceInfo) -> bool) -> String {
+        self.infos.iter().find(|d| is_it(d)).map(|d| d.name.clone()).unwrap_or_default()
+    }
+
+    /// Looks at what is known already and asks nothing of the system, so that the menu opens at once.
+    /// Only the delay comes from the plugins, because it can change with their settings.
+    pub fn view(&self) -> View {
+        let lanes = self.states().into_iter().filter_map(|(name, state)| {
+            let lane = self.config.lane(&name)?;
+            let plugins = lane.plugins.iter().enumerate().map(|(slot, plugin)| {
+                let loaded = self.plugins.get(&(name.clone(), slot)).map(|p| match &p.loading {
+                    Loading::Ready { instance, .. } => Ok(instance.name().to_string()),
+                    Loading::Pending => Err(Reason::PluginLoading),
+                    Loading::Failed(reason) => Err(reason.clone()),
+                });
+                PluginView { bypass: plugin.bypass, loaded }
+            });
+            let plugins = plugins.collect();
+            Some(LaneView { name, on: lane.enabled && !self.paused, state, plugins })
+        });
+        let devices = self.config.devices.iter().map(|d| DeviceView {
+            alias: d.alias.clone(),
+            label: d.label().to_string(),
+            info: resolve(d, &self.infos).cloned(),
+        });
+        View {
+            config_error: self.config_error.clone(),
+            problems: self.problems.values().cloned().collect(),
+            paused: self.paused,
+            lanes: lanes.collect(),
+            devices: devices.collect(),
+            dropouts: self.dropouts(),
         }
     }
 
-    /// The configured devices with what is known about them.
-    pub fn device_infos(&self) -> Vec<(String, String, Option<&DeviceInfo>)> {
-        let devices = self.config.devices.iter();
-        devices.map(|d| (d.alias.clone(), d.label().to_string(), find(d, &self.infos))).collect()
+    /// Of all running lanes. Lanes with the same clock device share its overloads.
+    fn dropouts(&self) -> Option<u64> {
+        let lanes = self.lanes.iter().map(|l| l.stats.faults());
+        let is_clock = |d: &&RunningDevice| self.lanes.iter().any(|l| l.spec.clock == d.spec.uid);
+        let devices = self.devices.iter().filter(is_clock).map(|d| d.stream.stats().faults());
+        (!self.lanes.is_empty()).then(|| lanes.chain(devices).sum())
     }
 
     /// One line per lane and device with all counters, for the command line.

@@ -130,18 +130,33 @@ is. `LOWLINE_HOME` replaces the folder.
 
 ## Tray
 
-One icon (template image, dimmed when nothing runs). The menu is built when it opens:
+`core/menu.rs` decides about icon, entries and words, `mac/tray.rs` turns them into `NSMenuItem`s.
 
-    Speakers  -  running, 4.3 ms, 5 %            > On | SoundID: open window, bypass | 0 faults (reset)
-    Phones 2  -  off                             > On
-    -----
-    Scarlett 18i8 USB  -  48 kHz                 > Buffer 16, 32, 64, 128
-    -----
-    Edit configuration...   Open at Login   Quit
+The icon is an SF Symbol (template image) and follows the state by itself: `waveform` (running), `waveform.slash`
+(nothing is on), `waveform.badge.magnifyingglass` (a lane waits, for example for a device) and
+`waveform.badge.exclamationmark` (a line at the top of the menu, or a lane that needs the user). Of several lanes the
+one in trouble counts. The menu is flat, so that everything common is one click after opening it:
 
-Problems (a broken config, a failed save) are lines at the top. The latency is calculated from what the drivers and
-plugins report, for the slowest input to the first output. Faults are under- and overruns, plugin errors and
-overloads of the clock device.
+    Speakers                     lane; a click switches it, a checkmark means on
+      4.3 ms                     second line: delay, dropouts, missing outputs, or why it waits and what to do
+        SoundID Reference...     opens the window
+        Bypass SoundID Reference
+    Phones 2
+      Off
+    -----
+    Scarlett 18i8 USB            > Buffer Size: 16 frames (4.3 ms), 32, 64, 128
+      48 kHz, 16 frames
+    No Dropouts                  or "3 Dropouts, Reset", for all lanes that run
+    -----
+    Edit Configuration...   Open at Login   Quit Lowline
+
+Problems (a broken config, a failed save) are at the top. An error says in plain words what has happened and what to do,
+with an entry that opens the right place if there is one; its technical cause is in the tooltip only. Before macOS 14.4
+there is no second line, so its text follows the name.
+
+The menu is built when it opens, from what the engine knows already: no device is asked, and of the plugins only their
+delay. The delay is calculated from what the drivers and plugins report, for the slowest input to the first output.
+Dropouts are under- and overruns, plugin errors and overloads of the clock device.
 
 Not in version 1: editing the wiring in the menu, meters, recording, MIDI, VST3.
 

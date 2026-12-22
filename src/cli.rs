@@ -2,7 +2,7 @@
 
 use lowline::core::build::latency;
 use lowline::core::config::{Config, PluginId};
-use lowline::core::plan::{Wanted, find, plan};
+use lowline::core::plan::{Reason, Wanted, find, plan};
 use lowline::core::store::{self, Home};
 use lowline::mac::{app, au, hal};
 use std::path::PathBuf;
@@ -101,7 +101,7 @@ fn check(path: PathBuf) -> Result<(), String> {
     let installed: Vec<PluginId> = au::list().iter().map(|p| p.id).collect();
     let result = plan(&config, &as_wanted, false, |_, spec| {
         match spec.plugins.iter().find(|p| !installed.contains(&p.id)) {
-            Some(plugin) => Err(format!("plugin {} is not installed", plugin.id)),
+            Some(plugin) => Err(Reason::PluginMissing(plugin.id)),
             None => Ok(()),
         }
     });

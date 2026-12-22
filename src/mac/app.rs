@@ -3,6 +3,8 @@
 use super::engine::Engine;
 use super::events;
 use super::tray::Tray;
+use crate::core::menu;
+use crate::core::plan::LaneState;
 use crate::core::store::Home;
 use block2::RcBlock;
 use objc2::MainThreadMarker;
@@ -74,13 +76,19 @@ impl App {
         }
     }
 
+    pub fn save_open(&mut self) {
+        self.engine.save_open();
+        self.show();
+    }
+
+    /// Shows the state. To be called after everything that can change it.
     pub fn show(&mut self) {
         if let Some(tray) = &self.tray {
-            tray.show_running(self.engine.is_running());
+            tray.show(menu::icon(&self.engine.view()));
         }
         if self.verbose {
             let states = self.engine.states().into_iter().map(|(name, state)| match state {
-                super::engine::LaneState::Running { milliseconds, .. } => {
+                LaneState::Running { milliseconds, .. } => {
                     format!("{name}: running, {milliseconds:.1} ms\n")
                 }
                 state => format!("{name}: {state:?}\n"),

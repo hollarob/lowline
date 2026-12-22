@@ -35,7 +35,7 @@ audio input, also the loopback of an interface.
 
 ## Configure
 
-Choose "Edit configuration…" in the menu. The file is
+Choose "Edit Configuration…" in the menu. The file is
 `~/Library/Application Support/Lowline/config.toml`, and it is read again whenever it is saved. If it
 has an error, the running setup goes on and the menu shows the line.
 

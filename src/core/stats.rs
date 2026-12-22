@@ -41,6 +41,10 @@ pub struct DeviceStats {
 }
 
 impl DeviceStats {
+    pub fn faults(&self) -> u64 {
+        self.overloads.load(Relaxed) + self.bad_layout.load(Relaxed)
+    }
+
     pub fn reset(&self) {
         self.overloads.store(0, Relaxed);
         self.bad_layout.store(0, Relaxed);

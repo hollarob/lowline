@@ -27,7 +27,7 @@ pub fn build(
     stages: Vec<Stage>,
     stats: &Arc<LaneStats>,
 ) -> Result<Built, String> {
-    let side = |uid: &str| side(uid).ok_or_else(|| format!("device {uid} is not running"));
+    let side = |uid: &str| side(uid).ok_or_else(|| "a device is not running".to_string());
     let clock = side(&spec.clock)?;
     let margin = spec.margin_ms / 1000.0;
     let mut built = Built { lane: Vec::new(), captures: Vec::new() };
