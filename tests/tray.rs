@@ -25,8 +25,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
-/// AULowpass.
-const PLAIN: &str = "aufx/lpas/appl";
+/// AUMatrixReverb, which has no window of its own.
+const PLAIN: &str = "aufx/mrev/appl";
 
 /// Called again and again until it returns true.
 type Step = (String, Box<dyn FnMut() -> bool>);
