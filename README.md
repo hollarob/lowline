@@ -76,8 +76,8 @@ files in the folder `plugins` as well.
 
 ## Development
 
-    cargo test                                             # simulated devices, no hardware needed
-    cargo test --test plugin -- --ignored                  # needs SoundID Reference and a saved state
+    cargo test                                             # simulated devices, Apple's effects, no hardware needed
+    cargo test --release --test plugin -- --ignored        # needs SoundID Reference and a saved state
     cargo test --release --test device -- --ignored        # needs BlackHole 2ch, not in use
 
 ## Licence
