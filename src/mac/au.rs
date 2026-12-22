@@ -246,6 +246,11 @@ impl Instance {
             feed.copy = Planar::new(format.channels_in, format.frames);
             self.format = Some(format);
         }
+        // Else a delay or reverb would play what it still holds from the last time. Starting alone does
+        // not clear everything either: a compressor (AUDynamicsProcessor) keeps its gain.
+        // SAFETY: the unit is valid and not being rendered.
+        check(unsafe { AudioUnitReset(self.unit(), kAudioUnitScope_Global, 0) }, "resetting")
+            .map_err(|e| format!("{}: {e}", self.name()))?;
         Ok(Box::new(Renderer {
             unit: self.unit.clone(),
             channels_out: format.channels_out,
