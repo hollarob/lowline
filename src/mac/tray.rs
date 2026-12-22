@@ -73,6 +73,10 @@ impl Tray {
         Self { item, target, shown: Cell::new(None) }
     }
 
+    pub fn menu(&self) -> Option<Retained<NSMenu>> {
+        self.item.menu(self.target.mtm())
+    }
+
     pub fn show(&self, icon: Icon) {
         let Some(button) = self.item.button(self.target.mtm()) else { return };
         if self.shown.replace(Some(icon)) == Some(icon) {

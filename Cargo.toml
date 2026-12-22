@@ -65,3 +65,7 @@ harness = false
 [[test]]
 name = "device"
 harness = false
+
+[[test]]
+name = "tray"
+harness = false

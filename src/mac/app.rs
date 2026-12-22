@@ -81,6 +81,11 @@ impl App {
         self.show();
     }
 
+    /// For the tests.
+    pub fn menu(&self) -> Option<Retained<NSMenu>> {
+        self.tray.as_ref()?.menu()
+    }
+
     /// Shows the state. To be called after everything that can change it.
     pub fn show(&mut self) {
         if let Some(tray) = &self.tray {
