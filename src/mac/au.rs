@@ -207,6 +207,7 @@ impl Instance {
     pub fn prepare(&mut self, format: Format) -> Result<Box<dyn Processor>, String> {
         if self.format != Some(format) {
             self.format = None;
+            self.check_channels(format.channels_in, format.channels_out)?;
             // SAFETY: the unit is valid and not being rendered.
             unsafe { AudioUnitUninitialize(self.unit()) };
             for (scope, channels) in
@@ -247,10 +248,31 @@ impl Instance {
         }
         Ok(Box::new(Renderer {
             unit: self.unit.clone(),
-            channels_out: format.channels_out.min(MAX_CHANNELS),
+            channels_out: format.channels_out,
             time: 0.0,
             list: BufferList { count: 0, buffers: [EMPTY; MAX_CHANNELS] },
         }))
+    }
+
+    /// Compares the channels with those that the plugin lists. Most plugins refuse others themselves,
+    /// but some start anyway and leave channels silent (AUReverb2 with 2 in and 4 out).
+    fn check_channels(&self, inputs: usize, outputs: usize) -> Result<(), String> {
+        let mut list = [AUChannelInfo { inChannels: 0, outChannels: 0 }; 256];
+        let mut size = size_of_val(&list) as u32;
+        // SAFETY: the buffer has the size that is passed along.
+        let code = unsafe {
+            let (property, scope) = (kAudioUnitProperty_SupportedNumChannels, kAudioUnitScope_Global);
+            let (data, size) = (NonNull::from(&mut list).cast(), NonNull::from(&mut size));
+            AudioUnitGetProperty(self.unit(), property, scope, 0, data, size)
+        };
+        let count = if code == 0 { size as usize / size_of::<AUChannelInfo>() } else { 0 };
+        let listed = &list[..count.min(list.len())];
+        // Without a list, the plugin itself has the last word.
+        let fits = listed.is_empty() || listed.iter().any(|c| fits(*c, inputs, outputs));
+        if fits && inputs.max(outputs) <= MAX_CHANNELS {
+            return Ok(());
+        }
+        Err(format!("{}: {inputs} channels in and {outputs} out are not supported", self.name()))
     }
 
     /// Delay in seconds that the plugin reports.
@@ -284,10 +306,28 @@ impl Instance {
     }
 
     pub fn set_state(&self, data: &[u8]) -> Result<(), String> {
+        // Whether a plugin notices that a state is not its own is up to the plugin.
+        let owner = state_owner(data).map_err(|e| format!("{}: its saved state: {e}", self.name()))?;
+        if owner != self.id {
+            return Err(format!("{}: its saved state belongs to {owner}", self.name()));
+        }
         let state = read_state(data)?;
         let state: *const CFPropertyList = CFRetained::as_ptr(&state).as_ptr();
         self.set("its saved state", kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, &state)
     }
+}
+
+/// Whether an entry of `kAudioUnitProperty_SupportedNumChannels` allows these channels.
+fn fits(entry: AUChannelInfo, inputs: usize, outputs: usize) -> bool {
+    let (most_in, most_out) = (i32::from(entry.inChannels), i32::from(entry.outChannels));
+    // -1 and -2 stand for any number, lower values for a total that must not be exceeded.
+    let side = |entry: i32, channels: usize| match entry {
+        -2 | -1 => true,
+        ..-2 => channels <= entry.unsigned_abs() as usize,
+        _ => channels == entry as usize,
+    };
+    // Twice -1 means any number, but the same on both sides.
+    side(most_in, inputs) && side(most_out, outputs) && ((most_in, most_out) != (-1, -1) || inputs == outputs)
 }
 
 fn read_state(data: &[u8]) -> Result<CFRetained<CFPropertyList>, String> {
@@ -430,4 +470,21 @@ unsafe extern "C-unwind" fn supply(
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_lists_are_read_as_apple_describes_them() {
+        let allows = |entry: (i16, i16), inputs, outputs| {
+            fits(AUChannelInfo { inChannels: entry.0, outChannels: entry.1 }, inputs, outputs)
+        };
+        assert!(allows((1, 2), 1, 2) && !allows((1, 2), 2, 2) && !allows((1, 2), 1, 1));
+        assert!(allows((-1, -1), 6, 6) && !allows((-1, -1), 1, 2));
+        assert!(allows((-1, -2), 1, 2) && allows((-2, -1), 5, 3));
+        assert!(allows((-1, 2), 7, 2) && !allows((-1, 2), 7, 1));
+        assert!(allows((-8, -4), 8, 3) && !allows((-8, -4), 9, 3) && !allows((-8, -4), 8, 5));
+    }
 }
