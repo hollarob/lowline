@@ -6,7 +6,9 @@ use assert_no_alloc::assert_no_alloc;
 use common::*;
 use lowline::core::link::{ClockFilter, MAX_CORRECTION, Side, link};
 use lowline::core::stats::LaneStats;
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 struct Case {
     writer: (f64, f64, usize),
@@ -160,4 +162,182 @@ fn recovers_after_an_interruption() {
     assert_eq!(stats.faults(), 1);
     // A 440 Hz sine of amplitude 0.5 moves 0.029 per sample; a click would be up to 0.5.
     assert!(largest_step < 0.04, "step {largest_step}");
+}
+
+/// One interruption, `from` and `to` in seconds.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// The writer's device stops; what it would have captured is lost.
+    WriterStops(f64, f64),
+    /// The writer's callbacks are held up and then all come at once; nothing is lost.
+    WriterLate(f64, f64),
+    /// The reader's device stops while the writer goes on.
+    ReaderStops(f64, f64),
+}
+
+struct Heard {
+    /// Output time, level, and how long ago the sound was captured.
+    samples: Vec<(f64, f32, f64)>,
+    stats: Arc<LaneStats>,
+    /// Target delay and margin growth at the end, in seconds.
+    target: f64,
+    grown: f64,
+}
+
+impl Heard {
+    /// The largest age of what is audible in `span` compared with the target delay.
+    fn too_old(&self, span: Range<f64>) -> f64 {
+        let audible = self.samples.iter().filter(|(t, level, _)| span.contains(t) && *level > 0.01);
+        audible.map(|(_, _, age)| age - self.target).fold(f64::MIN, f64::max)
+    }
+
+    /// Seconds in `span` in which the signal is not at its full level.
+    fn dropout(&self, span: Range<f64>) -> f64 {
+        let low = self.samples.iter().filter(|(t, level, _)| span.contains(t) && *level < 0.98);
+        low.count() as f64 / 48_000.0
+    }
+}
+
+/// Runs a link for `seconds`. One channel carries a constant and the other the time of capture, so
+/// that their ratio tells the age of what is heard at any gain.
+fn interrupted(frames: (usize, usize), fault: Fault, seconds: f64, seed: u64) -> Heard {
+    const RATE: f64 = 48_000.0;
+    let mut writes = Callbacks::new(RATE, -60.0, frames.0, 2 * seed + 3);
+    let mut reads = Callbacks::new(RATE, 40.0, frames.1, 2 * seed + 4);
+    let stats = Arc::new(LaneStats::default());
+    let sides = (Side { rate: RATE, frames: frames.0 }, Side { rate: RATE, frames: frames.1 });
+    let (mut writer, mut reader) = link(2, sides.0, sides.1, MARGIN, stats.clone()).unwrap();
+    let (mut writer_clock, mut reader_clock) = (ClockFilter::new(RATE), ClockFilter::new(RATE));
+    let before = reader.target();
+    // The simulated clocks start at 100 s.
+    let within = |time: f64, from: f64, to: f64| (100.0 + from..100.0 + to).contains(&time);
+    let arrival = |writes: &mut Callbacks| {
+        let time = writes.next();
+        match fault {
+            Fault::WriterLate(from, to) if within(time, from, to) => 100.0 + to,
+            _ => time,
+        }
+    };
+
+    let mut samples = Vec::new();
+    let (mut write_at, mut read_at) = (arrival(&mut writes), reads.next());
+    while read_at < 100.0 + seconds {
+        while write_at <= read_at {
+            let captured = writes.due() - 2.0 * frames.0 as f64 / writes.actual - 100.0;
+            let step = 1.0 / writes.actual;
+            if !matches!(fault, Fault::WriterStops(from, to) if within(write_at, from, to)) {
+                assert_no_alloc(|| {
+                    writer.write(writer_clock.tick(write_at, frames.0), frames.0, |channel, places| {
+                        for (i, x) in places.enumerate() {
+                            *x = if channel == 0 { 1.0 } else { (captured + i as f64 * step) as f32 };
+                        }
+                    });
+                });
+            }
+            write_at = arrival(&mut writes);
+        }
+        if !matches!(fault, Fault::ReaderStops(from, to) if within(read_at, from, to)) {
+            assert_no_alloc(|| reader.read(reader_clock.tick(read_at, frames.1), frames.1));
+            let due = reads.due() - frames.1 as f64 / reads.actual - 100.0;
+            let output = reader.output().ch(0).iter().zip(reader.output().ch(1));
+            samples.extend(output.enumerate().map(|(i, (level, time))| {
+                let now = due + i as f64 / reads.actual;
+                (now, *level, now - f64::from(time / level))
+            }));
+        }
+        read_at = reads.next();
+    }
+    let (target, grown) = (reader.target() / RATE, (reader.target() - before) / RATE);
+    Heard { samples, stats, target, grown }
+}
+
+const BLOCKS: [(usize, usize); 7] =
+    [(16, 16), (32, 32), (128, 128), (512, 512), (32, 512), (512, 32), (16, 256)];
+
+/// Stops that the clock filter does not notice, and longer ones: at most one underrun each.
+#[test]
+fn a_writer_that_stops_is_one_underrun() {
+    for length in [0.0014, 0.0019, 0.004, 0.03, 0.5] {
+        for (frames, seed) in BLOCKS.into_iter().flat_map(|b| (0..10).map(move |seed| (b, seed))) {
+            let from = 3.0 + seed as f64 * 0.00137;
+            let heard = interrupted(frames, Fault::WriterStops(from, from + length), 8.0, seed);
+            let name = format!("{frames:?}, {length} s, seed {seed}");
+            let underruns = heard.stats.underruns.load(Relaxed);
+            assert!(underruns <= 1, "{name}: {underruns} underruns");
+            assert!(underruns == 1 || length < 0.03, "{name}: no underrun");
+            assert!((heard.grown - 0.5 * MARGIN * underruns as f64).abs() < 1e-9, "{name}: {}", heard.grown);
+            // What was lost without notice stays in the sound as a gap of that length.
+            let old = heard.too_old(from + length..8.0);
+            assert!(old < 0.0005 + if length < 0.01 { length } else { 0.0 }, "{name}: {old} s too old");
+        }
+    }
+}
+
+/// Nothing is lost, so the frames in the ring are still good: the signal must not wait for new ones.
+#[test]
+fn a_late_writer_costs_no_more_than_the_restart() {
+    // Later than this and the clock filter takes it for a stop.
+    for ((writer, reader), late) in [((32, 512), 0.0019), ((512, 512), 0.006), ((16, 256), 0.0019)] {
+        let mut found = 0;
+        for seed in 0..40 {
+            let from = 3.0 + seed as f64 * 0.00137;
+            let heard = interrupted((writer, reader), Fault::WriterLate(from, from + late), 8.0, seed);
+            found += heard.stats.underruns.load(Relaxed);
+            // One block is lost, and the filter and the fade need 6.4 ms.
+            let (dropout, limit) = (heard.dropout(2.0..8.0), reader as f64 / 48_000.0 + 0.0065);
+            assert!(dropout < limit, "{writer} to {reader}, seed {seed}: silent for {dropout} s");
+        }
+        assert!(found > 0, "{writer} to {reader}: never late enough");
+    }
+}
+
+/// The ring keeps the sound for a while and then drops blocks. Nothing from then may be played.
+#[test]
+fn a_reader_that_stops_hears_nothing_old() {
+    for length in [0.03, 0.07, 0.1, 0.13, 2.0] {
+        for (frames, seed) in BLOCKS.into_iter().flat_map(|b| (0..5).map(move |seed| (b, seed))) {
+            let from = 3.0 + seed as f64 * 0.00137;
+            let heard = interrupted(frames, Fault::ReaderStops(from, from + length), 6.0 + length, seed);
+            let name = format!("{frames:?}, {length} s, seed {seed}");
+            let underruns = heard.stats.underruns.load(Relaxed);
+            assert!(underruns <= 1, "{name}: {underruns} underruns");
+            if underruns == 1 {
+                // In the first block the last sample from before the stop decays.
+                let old = heard.too_old(from + length + (frames.1 + 64) as f64 / 48_000.0..f64::MAX);
+                assert!(old < 0.0005, "{name}: {old} s too old");
+            }
+            let late = heard.samples.iter().filter(|(t, ..)| *t > from + length + 0.2);
+            assert!(
+                late.count() > 0 && heard.dropout(from + length + 0.2..f64::MAX) == 0.0,
+                "{name}: silent"
+            );
+        }
+    }
+}
+
+/// The writer runs first, as when the reader's device takes longer to start.
+#[test]
+fn a_late_first_start_hears_nothing_old() {
+    for length in [0.0, 0.08, 0.12, 2.0] {
+        for (frames, seed) in BLOCKS.into_iter().flat_map(|b| (0..5).map(move |seed| (b, seed))) {
+            let heard = interrupted(frames, Fault::ReaderStops(0.0, length), 3.0 + length, seed);
+            let old = heard.too_old(length..f64::MAX);
+            assert!(old < 0.0005, "{frames:?}, {length} s, seed {seed}: {old} s too old");
+            assert_eq!(heard.dropout(length + 0.2..f64::MAX), 0.0, "{frames:?}, {length} s, seed {seed}");
+        }
+    }
+}
+
+/// After a short pause of the reader the loop shortens the delay at its limit for half a minute. It
+/// must not run past the target then, which would be a second dropout.
+#[test]
+fn the_loop_does_not_overshoot_after_a_pause() {
+    for (frames, length) in [((512, 32), 0.03), ((512, 512), 0.03), ((16, 256), 0.004), ((128, 128), 0.004)] {
+        for seed in 0..5 {
+            let heard = interrupted(frames, Fault::ReaderStops(3.0, 3.0 + length), 45.0, seed);
+            assert_eq!(heard.stats.faults(), 0, "{frames:?}, seed {seed}");
+            let old = heard.too_old(44.0..45.0);
+            assert!(old.abs() < 0.0005, "{frames:?}, seed {seed}: {old} s too old");
+        }
+    }
 }
