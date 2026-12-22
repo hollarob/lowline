@@ -158,9 +158,9 @@ fn state_survives_a_restart() {
     assert!(error < -60.0);
 }
 
-/// Compares with the wanted sound, at once and until it is the same. At rates other than 48 kHz, a new
-/// instance starts with a rough version of its filter and has the exact one some hundredths of a second
-/// later.
+/// Compares with the wanted sound, at once and until it is the same. At rates other than 48 kHz, SoundID
+/// starts with a rough version of its filter and has the exact one some hundredths of a second after the
+/// first sound.
 fn settles(processor: &mut dyn Processor, sizes: &[usize], wanted: &[f32], what: &str) {
     let mut error = || difference(&render(processor, &signal(), 2, sizes)[0][SETTLE..], wanted);
     let first = error();
@@ -176,14 +176,16 @@ fn settles(processor: &mut dyn Processor, sizes: &[usize], wanted: &[f32], what:
 }
 
 fn rates_and_block_sizes() {
-    let (id, state) = saved();
     let mut plugin = load();
     for rate in [44_100.0, 48_000.0, 96_000.0, 48_000.0] {
-        // Prepared before it gets its state: then the filter is exact from the start.
-        let mut exact = open(id);
+        // An instance that has its exact filter. It asks for it when it gets the first sound.
+        let mut exact = load();
         let mut processor = exact.prepare(stereo(rate, 512)).unwrap();
-        exact.set_state(&state).unwrap();
+        play(processor.as_mut(), 512);
+        run_loop(1.0);
         let wanted = play(processor.as_mut(), 512);
+        run_loop(0.5);
+        assert!(difference(&play(processor.as_mut(), 512), &wanted) < -100.0, "it still changes");
         assert!(wanted.iter().any(|x| x.abs() > 0.01), "silent at {rate} Hz");
 
         let mut new = load();

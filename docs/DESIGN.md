@@ -18,10 +18,12 @@ Target: macOS 14.2 or later, Apple Silicon, Rust stable. Not for the App Store.
   It loads in 0.2 to 1.8 s. Its state (`ClassInfo`) is 2 to 3 MB and works at once, also when it is set before
   the plugin is initialised. See `spikes/au_bench.c` and `tests/plugin.rs`.
 - SoundID at 44.1 and 96 kHz: a new instance starts with a rough filter (38 to 48 dB below the signal off) and has the
-  exact one 0.02 s later. It delays by 0 to 1 frames and reports 0 to 2. Each load leaves about 45 KB in
+  exact one 0.02 s after the first sound. It delays by 0 to 1 frames and reports 0 to 2. Each load leaves about 45 KB in
   500 blocks behind, of 48 MB; Apple's effects leave nothing, so this is the plugin.
 - Rendering with Apple's effects allocates no memory, neither in our code nor in theirs (`tests/effects.rs`).
 - Loading a state makes SoundID write to its own shared files (settings, target presets), in every host.
+  Sometimes it then reads a half-written file ("parse error" in its log), and in a few of these cases the new instance
+  sounds wrong for good (18 dB below the signal off). Neither the plugin nor Lowline reports that. Open.
 
 ## Signal model
 
