@@ -79,10 +79,11 @@ impl ClockFilter {
     }
 }
 
-/// Says that the writer had written `position` frames at `tick`.
+/// Says that the writer had written `position` frames at `tick`, the last block with `frames` frames.
 #[derive(Clone, Copy)]
 struct Stamp {
     position: u64,
+    frames: usize,
     tick: Tick,
 }
 
@@ -245,7 +246,7 @@ impl Writer {
             self.stats.overruns.fetch_add(1, Relaxed);
         }
         // A full stamp ring means that nobody reads; the reader waits for a fresh stamp then.
-        let _ = self.stamps.push(Stamp { position: self.position, tick });
+        let _ = self.stamps.push(Stamp { position: self.position, frames, tick });
     }
 }
 
@@ -283,10 +284,12 @@ impl Reader {
     pub fn read(&mut self, tick: Tick, frames: usize) {
         while let Ok(stamp) = self.stamps.pop() {
             if let Some(last) = self.latest.replace(stamp) {
+                // From the start of one block to the start of the next, so that their sizes may differ.
                 let passed = (stamp.tick.time - last.tick.time) * last.tick.rate;
-                let missing = passed - (stamp.position as f64 - last.position as f64);
+                let begin = |stamp: Stamp| stamp.position as f64 - stamp.frames as f64;
+                let missing = passed - (begin(stamp) - begin(last));
                 // The writer has paused, or blocks were dropped because the ring was full. The clock
-                // filter hides what is shorter than 0.75 blocks.
+                // filter hides what is shorter than 0.75 blocks or 2 ms.
                 if missing > 0.5 * self.writer.frames as f64 {
                     self.gap = last.position;
                 }

@@ -315,6 +315,60 @@ fn a_reader_that_stops_hears_nothing_old() {
     }
 }
 
+/// Runs a link for a minute whose writer delivers blocks of these sizes in turn, in parts of at most
+/// `largest` frames as in a stream. Returns the faults, the target delay and the silent blocks after
+/// the first second.
+fn steady(largest: usize, sizes: &[usize], reader_frames: usize, margin: f64) -> (u64, f64, usize) {
+    let stats = Arc::new(LaneStats::default());
+    let side = |frames| Side { rate: 48_000.0, frames };
+    let (mut writer, mut reader) =
+        link(1, side(largest), side(reader_frames), margin, stats.clone()).unwrap();
+    let (mut writer_clock, mut reader_clock) = (ClockFilter::new(48_000.0), ClockFilter::new(48_000.0));
+    let mut reads = Callbacks::new(48_000.0, 0.0, reader_frames, 4);
+    let mut random = Random(5);
+    let mut sizes = sizes.iter().cycle();
+    let (mut due, mut silent) = (100.0, 0);
+    let mut write_at = due;
+    loop {
+        let read_at = reads.next();
+        while write_at <= read_at {
+            let (size, mut done) = (*sizes.next().unwrap(), 0);
+            while done < size {
+                let count = largest.min(size - done);
+                let tick = writer_clock.tick(write_at + done as f64 / 48_000.0, count);
+                assert_no_alloc(|| writer.write(tick, count, |_, places| places.for_each(|x| *x = 1.0)));
+                done += count;
+            }
+            due += size as f64 / 48_000.0;
+            write_at = due + random.next() * 0.0003;
+        }
+        assert_no_alloc(|| reader.read(reader_clock.tick(read_at, reader_frames), reader_frames));
+        silent += usize::from(read_at > 101.0 && !reader.is_running());
+        if read_at > 160.0 {
+            return (stats.faults(), reader.target() / 48_000.0, silent);
+        }
+    }
+}
+
+/// A device may deliver more frames than it was asked for, or a changing number.
+#[test]
+fn blocks_of_changing_size_are_no_gap() {
+    for (largest, sizes) in [
+        (512, &[512][..]),
+        (512, &[512, 513]),
+        (512, &[513]),
+        (512, &[200, 512, 17]),
+        (16, &[16, 17]),
+        (16, &[17]),
+        (16, &[24]),
+    ] {
+        for reader_frames in [16, 512] {
+            let (faults, _, silent) = steady(largest, sizes, reader_frames, MARGIN);
+            assert_eq!((faults, silent), (0, 0), "{sizes:?} in {largest} to {reader_frames}");
+        }
+    }
+}
+
 /// The writer runs first, as when the reader's device takes longer to start.
 #[test]
 fn a_late_first_start_hears_nothing_old() {
