@@ -1,7 +1,7 @@
 //! Brings what runs in line with the configuration and the devices. Lives on the main thread.
 
 use super::au::{Format, Instance};
-use super::editor::{Editor, request_view};
+use super::editor::{Editor, PluginView, generic_view, request_view};
 use super::hal::{self, Listener};
 use super::permission::{self, Permission};
 use super::stream::Stream;
@@ -592,15 +592,16 @@ impl Engine {
         });
     }
 
-    fn show_editor(&mut self, key: &SlotKey, ticket: u64, view: objc2::rc::Retained<objc2_app_kit::NSView>) {
+    fn show_editor(&mut self, key: &SlotKey, ticket: u64, view: Option<PluginView>) {
         let Some(plugin) = self.plugins.get_mut(key).filter(|p| p.ticket == ticket) else { return };
         let Loading::Ready { editor, instance } = &mut plugin.loading else { return };
         if editor.is_some() {
             return;
         }
+        let Some(view) = view.or_else(|| generic_view(instance)) else { return };
         plugin.saved = instance.state().ok();
         let (title, closed) = (format!("{}: {}", key.0, instance.name()), key.clone());
-        *editor = Editor::show(&view, &title, move || {
+        *editor = Editor::show(view, &title, move || {
             let key = closed.clone();
             app::with(move |app| app.engine.editor_closed(&key));
         });

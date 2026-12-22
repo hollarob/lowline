@@ -1,11 +1,11 @@
 //! The window of a plugin.
 
 use super::au::Instance;
-use super::events;
+use super::{app::MainOnly, events};
 use block2::{DynBlock, RcBlock};
-use objc2::rc::{Allocated, Retained};
+use objc2::rc::{Allocated, Retained, Weak, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadMarker, MainThreadOnly, Message, class, msg_send};
+use objc2::{MainThreadMarker, MainThreadOnly, class, msg_send};
 use objc2_app_kit::*;
 use objc2_audio_toolbox::*;
 use objc2_core_foundation::{CFRetained, CFString, CFURL};
@@ -16,23 +16,52 @@ use std::ptr::NonNull;
 #[link(name = "CoreAudioKit", kind = "framework")]
 unsafe extern "C" {}
 
+/// The view of a plugin.
+pub struct PluginView {
+    view: Retained<NSView>,
+    /// Newer plugins (AUv3) come with a controller. The view does not keep it alive but needs it.
+    _controller: Option<Retained<NSViewController>>,
+}
+
+impl PluginView {
+    pub fn view(&self) -> &NSView {
+        &self.view
+    }
+}
+
 /// An open window. Closes when dropped.
 pub struct Editor {
     window: Retained<NSWindow>,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    /// Freed with the window; it keeps the controller alive until then.
+    _plugin: PluginView,
 }
 
-/// Gets the plugin's view and passes it to `done`; app extensions (AUv3) answer later.
-pub fn request_view(instance: &Instance, done: impl Fn(Retained<NSView>) + Clone + 'static) {
+/// Takes a controller from the plugin's thread to the main thread.
+struct ToMain(Option<Retained<NSViewController>>);
+
+// SAFETY: retaining is allowed on any thread; everything else happens on the main thread.
+unsafe impl Send for ToMain {}
+
+impl ToMain {
+    fn into_view(self) -> Option<PluginView> {
+        self.0.map(|controller| PluginView { view: controller.view(), _controller: Some(controller) })
+    }
+}
+
+/// Gets the plugin's own view and passes it to `done` on the main thread: at once, or later for app
+/// extensions (AUv3). None if it has no view of its own; then there is [`generic_view`].
+pub fn request_view(instance: &Instance, done: impl Fn(Option<PluginView>) + Clone + Send + 'static) {
     if let Some(view) = cocoa_view(instance) {
-        return done(view);
+        return done(Some(PluginView { view, _controller: None }));
     }
     let answer = done.clone();
     let block = RcBlock::new(move |controller: *mut NSViewController| {
+        // The plugin calls this on any thread, and views belong to the main thread.
         // SAFETY: the plugin passes a view controller or null.
-        if let Some(controller) = unsafe { Retained::retain(controller) } {
-            answer(controller.view());
-        }
+        let controller = ToMain(unsafe { Retained::retain(controller) });
+        let answer = answer.clone();
+        events::on_main(move || answer(controller.into_view()));
     });
     let block: &DynBlock<dyn Fn(*mut NSViewController)> = &block;
     // SAFETY: the value of this property is a block with one view controller.
@@ -46,10 +75,8 @@ pub fn request_view(instance: &Instance, done: impl Fn(Retained<NSView>) + Clone
             size_of::<*const c_void>() as u32,
         )
     };
-    if code != 0
-        && let Some(view) = generic_view(instance)
-    {
-        done(view);
+    if code != 0 {
+        done(None);
     }
 }
 
@@ -70,18 +97,29 @@ fn cocoa_view(instance: &Instance) -> Option<Retained<NSView>> {
 }
 
 /// Apple's list of sliders, for plugins without a window of their own.
-fn generic_view(instance: &Instance) -> Option<Retained<NSView>> {
+pub fn generic_view(instance: &Instance) -> Option<PluginView> {
     // SAFETY: a designated initialiser that takes an Audio Unit.
-    unsafe {
+    let view: Option<Retained<NSView>> = unsafe {
         let view: Allocated<NSView> = msg_send![class!(AUGenericView), alloc];
         msg_send![view, initWithAudioUnit: instance.unit()]
+    };
+    view.map(|view| PluginView { view, _controller: None })
+}
+
+/// Gives the window the size of the plugin's view.
+fn follow(window: &NSWindow, view: &NSView) {
+    let size = view.frame().size;
+    let current = window.contentRectForFrameRect(window.frame()).size;
+    if (size.width - current.width).abs() > 0.5 || (size.height - current.height).abs() > 0.5 {
+        window.setContentSize(size);
     }
 }
 
 impl Editor {
     /// `closed` is called on the main thread after the user has closed the window.
-    pub fn show(view: &NSView, title: &str, closed: impl Fn() + Clone + Send + 'static) -> Option<Self> {
+    pub fn show(plugin: PluginView, title: &str, closed: impl Fn() + Clone + Send + 'static) -> Option<Self> {
         let main = MainThreadMarker::new()?;
+        let view = &plugin.view;
         let mut style =
             NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable;
         let sizable =
@@ -107,14 +145,18 @@ impl Editor {
 
         let center = NSNotificationCenter::defaultCenter();
         let on_close = RcBlock::new(move |_: NonNull<NSNotification>| events::on_main(closed.clone()));
-        // Plugins change the size of their view and expect the window to follow.
-        let (follower, followed) = (window.clone(), view.retain());
+        // Plugins change the size of their view and expect the window to follow. Not at once: this may
+        // come from the middle of the window's own layout (AUNBandEQ), and then one leads to the other
+        // until the program ends.
+        let pair = (Weak::from_retained(&window), Weak::from_retained(view));
         let on_resize = RcBlock::new(move |_: NonNull<NSNotification>| {
-            let size = followed.frame().size;
-            let current = follower.contentRectForFrameRect(follower.frame()).size;
-            if (size.width - current.width).abs() > 0.5 || (size.height - current.height).abs() > 0.5 {
-                follower.setContentSize(size);
-            }
+            let pair = MainOnly(pair.clone());
+            events::on_main(move || {
+                let (window, view) = pair.into_inner();
+                if let (Some(window), Some(view)) = (window.load(), view.load()) {
+                    follow(&window, &view);
+                }
+            });
         });
         // SAFETY: the objects belong to the notifications, and the blocks run on the main thread,
         // where AppKit posts both.
@@ -134,7 +176,7 @@ impl Editor {
                 ),
             ]
         };
-        let editor = Self { window, observers };
+        let editor = Self { window, observers, _plugin: plugin };
         editor.front();
         Some(editor)
     }
@@ -155,7 +197,11 @@ impl Drop for Editor {
             // SAFETY: these are the observers from `show`.
             unsafe { center.removeObserver(observer) };
         }
-        self.window.setContentView(None);
-        self.window.close();
+        // The plugin is freed next, and its view must be gone by then. AppKit puts views aside until the
+        // end of the pool, so this needs one of its own.
+        autoreleasepool(|_| {
+            self.window.setContentView(None);
+            self.window.close();
+        });
     }
 }
