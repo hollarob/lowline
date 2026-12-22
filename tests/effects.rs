@@ -357,8 +357,8 @@ fn rates_and_block_sizes() {
 
 fn unloading_frees_everything() {
     // The measurement must notice a leak, first of all.
-    let (bytes, blocks) = growth(10, 200, || std::mem::forget(std::hint::black_box(vec![1u8; 20_000])));
-    assert!(bytes > 10_000.0 && blocks >= 1.0, "a leak shows as {bytes} bytes and {blocks} blocks");
+    let leak = growth(10, 200, || std::mem::forget(std::hint::black_box(vec![1u8; 20_000])));
+    assert!(leak.footprint > 10_000.0 && leak.bytes >= 20_000.0 && leak.blocks >= 1.0, "{leak:?}");
     let signal = noise(2, 4_096, 0.3);
     for (name, _) in SETTINGS {
         let state = adjusted(name).state().unwrap();
@@ -371,9 +371,9 @@ fn unloading_frees_everything() {
         };
         // Something else in the process may grow for once, but a leak shows every time.
         let fine = (0..3).any(|_| {
-            let (bytes, blocks) = growth(50, 200, &mut load);
-            println!("{name}: {bytes} bytes and {blocks:.2} blocks more per load");
-            bytes < 4_096.0 && blocks < 1.0
+            let growth = growth(50, 200, &mut load);
+            println!("{name}, per load: {growth:?}");
+            growth.footprint < 4_096.0 && growth.bytes < 100.0 && growth.blocks < 1.0
         });
         assert!(fine, "{name} leaves memory behind");
     }

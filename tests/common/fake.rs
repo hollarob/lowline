@@ -62,7 +62,8 @@ pub fn register(kind: [u8; 4]) -> PluginId {
         componentType: u32::from_be_bytes(*b"aufx"),
         componentSubType: u32::from_be_bytes(kind),
         componentManufacturer: u32::from_be_bytes(*b"Test"),
-        componentFlags: if extension { AudioComponentFlags::IsV3AudioUnit.0 } else { 0 },
+        componentFlags: AudioComponentFlags::SandboxSafe.0
+            | if extension { AudioComponentFlags::IsV3AudioUnit.0 } else { 0 },
         componentFlagsMask: 0,
     };
     // SAFETY: a null component starts the search, and `make` returns a complete plugin.

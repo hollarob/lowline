@@ -246,18 +246,17 @@ fn unloading_frees_everything() {
     };
     // What an instance needs that is not freed.
     drop(round());
-    let before = footprint();
+    let before = allocated().0;
     let kept: Vec<Instance> = (0..5).map(|_| round()).collect();
-    let size = (footprint() - before) as f64 / 5.0;
+    let size = (allocated().0 - before) as f64 / 5.0;
     drop(kept);
-    // The plugin takes and returns memory in large pieces, so one measurement says little.
-    let fine = (0..3).any(|_| {
-        let (bytes, blocks) = growth(5, 20, || drop(round()));
-        let mb = |bytes: f64| bytes / 1_048_576.0;
-        println!("{:.2} MB and {blocks:.0} blocks more per load, of {:.1} MB", mb(bytes), mb(size));
-        bytes < size / 10.0
-    });
-    assert!(fine, "memory grows with every load");
+    let growth = growth(5, 20, || drop(round()));
+    println!("an instance has {size} bytes; more per load: {growth:?}");
+    // SoundID itself leaves about 45 KB behind.
+    assert!(growth.bytes < size / 10.0, "memory grows with every load");
+    // The footprint goes up and down by some 50 MB in all. With an instance left behind per load it would grow by
+    // several hundred.
+    assert!(growth.footprint < 1e7);
 }
 
 /// Times `process` on a real-time thread that wakes up for every block, as a device callback does.

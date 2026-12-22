@@ -166,26 +166,40 @@ pub fn footprint() -> i64 {
     info[18] as i64
 }
 
-/// Blocks of memory that are in use.
-pub fn allocations() -> i64 {
+/// Bytes and blocks of allocated memory that are in use.
+pub fn allocated() -> (i64, i64) {
     // SAFETY: a null zone means all zones; the result is written into `statistics`.
     unsafe {
         let mut statistics = std::mem::zeroed::<libc::malloc_statistics_t>();
         libc::malloc_zone_statistics(std::ptr::null_mut(), &mut statistics);
-        i64::from(statistics.blocks_in_use)
+        (statistics.size_in_use as i64, i64::from(statistics.blocks_in_use))
     }
 }
 
-/// How much memory a round of work leaves behind on average: bytes and blocks.
-pub fn growth(warm_up: usize, rounds: usize, mut work: impl FnMut()) -> (f64, f64) {
+/// How much memory a round of work leaves behind on average.
+#[derive(Debug)]
+pub struct Growth {
+    /// Includes what the system's allocator keeps for later, so it goes up and down.
+    pub footprint: f64,
+    /// Allocated and not freed.
+    pub bytes: f64,
+    pub blocks: f64,
+}
+
+pub fn growth(warm_up: usize, rounds: usize, mut work: impl FnMut()) -> Growth {
     let mut round = || autoreleasepool(|_| work());
     (0..warm_up).for_each(|_| round());
-    let (bytes, blocks) = (footprint(), allocations());
+    let (before, (bytes, blocks)) = (footprint(), allocated());
     (0..rounds).for_each(|_| round());
     // Some memory is given back a little later.
     std::thread::sleep(Duration::from_millis(200));
-    let rounds = rounds as f64;
-    ((footprint() - bytes) as f64 / rounds, (allocations() - blocks) as f64 / rounds)
+    let (after, now) = (footprint(), allocated());
+    let average = |difference: i64| difference as f64 / rounds as f64;
+    Growth {
+        footprint: average(after - before),
+        bytes: average(now.0 - bytes),
+        blocks: average(now.1 - blocks),
+    }
 }
 
 /// A lane with a chain of plugins on a simulated device, exactly as the program builds it.
