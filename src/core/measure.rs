@@ -75,7 +75,7 @@ pub fn measure(
 }
 
 /// The largest difference of all channels, with quiet sound and with sound at full level.
-pub fn compare(processor: &mut dyn Processor, filter: &Filter) -> Result<f64, String> {
+fn compare(processor: &mut dyn Processor, filter: &Filter) -> Result<f64, String> {
     let mut worst = f64::MIN;
     for level in [0.01, 1.0] {
         // Silence first, so that nothing is left of what was played before.
@@ -95,6 +95,20 @@ pub fn compare(processor: &mut dyn Processor, filter: &Filter) -> Result<f64, St
         }
     }
     Ok(worst)
+}
+
+/// The largest difference of two filters in dB.
+pub fn distance(a: &Filter, b: &Filter) -> f64 {
+    let mut worst = f64::MIN;
+    for (one, other) in [(a, b), (b, a)] {
+        for path in &one.paths {
+            let same = other.paths.iter().find(|p| (p.from, p.to) == (path.from, path.to));
+            let mut taps = same.map_or(Vec::new(), |p| p.taps.clone());
+            taps.resize(path.taps.len(), 0.0);
+            worst = worst.max(difference(&taps, &path.taps));
+        }
+    }
+    worst
 }
 
 fn click(

@@ -4,7 +4,7 @@ use super::app::{self, App};
 use super::au::{self, Format, Instance};
 use super::editor::{self, Editor, generic_view, request_view};
 use super::events;
-use super::freeze::{self, Freeze, SOUNDID};
+use super::freeze::{self, Freeze, Measuring, Progress, SOUNDID};
 use super::hal::{self, Listener};
 use super::permission::{self, Permission};
 use super::stream::Stream;
@@ -132,6 +132,8 @@ pub struct Engine {
     watching: bool,
     saving: bool,
     tending: bool,
+    /// Something big was freed.
+    unloaded: bool,
     /// The plugin whose filter is measured.
     frozen: PluginId,
 }
@@ -163,6 +165,7 @@ impl Engine {
             watching: false,
             saving: false,
             tending: false,
+            unloaded: false,
             frozen: SOUNDID,
         }
     }
@@ -671,6 +674,10 @@ impl Engine {
     }
 
     fn open_plugin(&mut self, key: &SlotKey, id: PluginId, ticket: u64) {
+        if id == self.frozen {
+            // It sometimes reads its settings wrongly if two processes load it at the same time.
+            self.plugins.values_mut().filter_map(|p| p.freeze.as_mut()).for_each(|f| f.measuring = None);
+        }
         // The usual plugins answer before `open` returns, others on another thread.
         let answer = Arc::new(std::sync::Mutex::new((None, true)));
         let (late, slot) = (answer.clone(), key.clone());
@@ -926,6 +933,8 @@ impl Engine {
         let more = keys.iter().fold(false, |more, key| self.tend_one(key) | more);
         if more {
             self.start_tending();
+        } else if std::mem::take(&mut self.unloaded) {
+            freeze::return_memory();
         }
     }
 
@@ -942,48 +951,36 @@ impl Engine {
         let is_idle = plugin.saved.is_none() && !plugin.opening && !plugin.has_editor();
         let is_settled = plugin.loaded.elapsed() >= SETTLE;
         let Some(freeze) = &mut plugin.freeze else { return false };
-        if let Some(measured) = freeze.take_result() {
-            if !is_idle {
-                // It was perhaps measured with settings that have changed since.
+        match freeze.measuring.as_mut().map(Measuring::poll) {
+            None | Some(Progress::Busy) => {}
+            Some(Progress::Filter(filter)) => {
+                let path = self.home.plugin_filter(&key.0, key.1, filter.rate);
+                let title = "The filter is not saved";
+                let text = "It is measured again at the next start. Check the free space on the disk.";
+                match store::write(&path, &filter.to_bytes(), false) {
+                    Ok(()) => self.problems.remove("filter"),
+                    Err(e) => self.problems.insert("filter", Problem::new(title, text, e.to_string())),
+                };
+                // The others are for the time when the device changes its sample rate.
+                if filter.rate == rate && filter.channels == channels {
+                    freeze.filter = Some(Arc::new(filter));
+                }
                 return true;
             }
-            match measured.result {
-                Ok(mut filter) => {
-                    let Some((fingerprint, _)) = self.fingerprint(key, wanted.id) else { return false };
-                    filter.fingerprint = fingerprint;
-                    let path = self.home.plugin_filter(&key.0, key.1, filter.rate);
-                    let title = "The filter is not saved";
-                    let text = "It is measured again at the next start. Check the free space on the disk.";
-                    match store::write(&path, &filter.to_bytes(), false) {
-                        Ok(()) => self.problems.remove("filter"),
-                        Err(e) => self.problems.insert("filter", Problem::new(title, text, e.to_string())),
-                    };
-                    // The others are for the time when the device changes its sample rate.
-                    if filter.rate == rate
-                        && filter.channels == channels
-                        && let Some(freeze) = self.plugins.get_mut(key).and_then(|p| p.freeze.as_mut())
-                    {
-                        freeze.filter = Some(Arc::new(filter));
-                    }
-                }
-                Err(why) if measured.rate == rate => {
-                    freeze.failed(why);
-                    return true;
-                }
-                // Without a filter for that rate, the plugin plays itself there and is measured again.
-                Err(why) => eprintln!("no filter at {} Hz: {why}", measured.rate),
+            Some(Progress::Done) if freeze.filter.is_some() => freeze.measuring = None,
+            Some(Progress::Done) => {
+                freeze.failed(format!("no filter at {rate} Hz"));
+                return true;
             }
-            if let Some(freeze) = self.plugins.get_mut(key).and_then(|p| p.freeze.as_mut())
-                && let Err(why) = freeze.go_on(measured.copies, channels, rate)
-            {
-                eprintln!("no filter for the other sample rates: {why}");
+            Some(Progress::Failed(why)) => {
+                freeze.failed(why);
+                return true;
             }
-            return true;
         }
         if is_idle && is_settled && freeze.is_unknown() && channels == wanted.channels_out {
             let Some((fingerprint, _)) = self.fingerprint(key, wanted.id) else { return false };
             let stored = self.stored_filter(key, fingerprint, channels, rate);
-            let state = std::fs::read(self.home.plugin_state(&key.0, key.1)).ok();
+            let state = self.home.plugin_state(&key.0, key.1);
             // All rates of the device, so that a change needs no plugin; first the one that plays.
             let clock = self.infos.iter().find(|d| d.object == object);
             let others = clock.into_iter().flat_map(|d| d.rates.iter().copied());
@@ -995,8 +992,9 @@ impl Engine {
             if stored.is_some() {
                 freeze.filter = stored;
             } else {
-                if let Err(why) = freeze.start(wanted.id, state.as_deref(), channels, rates) {
-                    freeze.failed(why);
+                match Measuring::start(wanted.id, state, fingerprint, channels, rates) {
+                    Ok(measuring) => freeze.measuring = Some(measuring),
+                    Err(why) => freeze.failed(why),
                 }
             }
             return true;
@@ -1021,6 +1019,7 @@ impl Engine {
             (Some(_), Loading::Ready { instance, .. }) => {
                 let name = instance.name().to_string();
                 plugin.loading = Loading::Frozen { name };
+                self.unloaded = true;
                 busy
             }
             (None, Loading::Ready { instance, .. }) if freeze.plays_filter => {

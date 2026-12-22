@@ -4,7 +4,7 @@ use lowline::core::build::latency;
 use lowline::core::config::{Config, PluginId};
 use lowline::core::plan::{Reason, Wanted, find, plan};
 use lowline::core::store::{self, Home};
-use lowline::mac::{app, au, hal};
+use lowline::mac::{app, au, freeze, hal};
 use std::path::PathBuf;
 
 const USAGE: &str = "\
@@ -29,6 +29,8 @@ pub fn run(arguments: Vec<String>) -> Result<(), String> {
             }
             app::run(true, Some(seconds))
         }
+        // Lowline starts itself like this, so the help does not tell.
+        ["measure"] => freeze::help(),
         ["devices"] => devices(),
         ["plugins"] => plugins(),
         ["check"] => check(Home::from_environment()?.config()),

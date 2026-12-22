@@ -38,6 +38,9 @@ thread_local! {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("measure") {
+        return lowline::mac::freeze::help().unwrap(); // Lowline starts its own program for this.
+    }
     let Ok(device) = std::env::var("LOWLINE_DEVICE") else {
         println!("test tray ... ignored, needs LOWLINE_DEVICE");
         return;
@@ -317,7 +320,20 @@ fn script() -> Vec<Step> {
         println!("tray: its plugin is {own}");
     });
     let own = if std::env::var_os("LOWLINE_PLUGIN").is_some() { "SoundID" } else { "AUDelay" };
+    // The filter of SoundID plays by then, so its window has to load it again.
+    let measured = || std::fs::read_dir(home().join("plugins")).unwrap().count() > 5;
+    if own == "SoundID" {
+        s.until("its filter is measured at the rates of the device", measured);
+        s.wait(3.0);
+    }
     s.window(own, "window-plugin");
+    if own == "SoundID" {
+        s.wait(12.0);
+        s.once("nothing was lost", || {
+            println!("{}", text());
+            assert!(text().contains("No Dropouts") && line("First").contains(" ms"));
+        });
+    }
 
     let kept = std::rc::Rc::new(RefCell::new(String::new()));
     let keep = kept.clone();
