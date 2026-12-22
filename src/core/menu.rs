@@ -37,6 +37,8 @@ pub struct PluginView {
     pub bypass: bool,
     /// Its name, or why it cannot be used. None if nobody has tried to load it.
     pub loaded: Option<Result<String, Reason>>,
+    /// Why its filter cannot be played without it, if that was tried.
+    pub refused: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -306,7 +308,11 @@ fn lane(lane: &LaneView) -> Vec<Item> {
         match &plugin.loaded {
             Some(Ok(name)) => {
                 let window = Action::Window(lane.name.clone(), slot);
-                items.push(Item::action(&format!("{name}\u{2026}"), window));
+                let item = Item::action(&format!("{name}\u{2026}"), window);
+                items.push(match &plugin.refused {
+                    Some(why) => item.subtitle("Needs more power: its filter cannot be measured", why),
+                    None => item,
+                });
                 let edit = Edit::Bypass { lane: lane.name.clone(), slot, on: !plugin.bypass };
                 let item = Item::action(&format!("Bypass {name}"), Action::Edit(edit));
                 items.push(Item { checked: plugin.bypass, ..item });

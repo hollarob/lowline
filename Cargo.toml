@@ -75,7 +75,3 @@ harness = false
 [[test]]
 name = "tray"
 harness = false
-
-[[test]]
-name = "filter"
-harness = false

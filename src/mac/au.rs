@@ -53,6 +53,13 @@ pub fn list() -> Vec<PluginInfo> {
     found
 }
 
+/// One installed plugin.
+pub fn find(id: PluginId) -> Option<PluginInfo> {
+    // SAFETY: starts the search at the first component.
+    let component = unsafe { AudioComponentFindNext(null_mut(), NonNull::from(&description(id))) };
+    if component.is_null() { None } else { info(component) }
+}
+
 fn info(component: AudioComponent) -> Option<PluginInfo> {
     let mut description = description(PluginId([0; 3]));
     let mut version = 0u32;

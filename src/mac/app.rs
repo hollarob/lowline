@@ -81,6 +81,11 @@ impl App {
         }
     }
 
+    pub fn tend(&mut self) {
+        self.engine.tend();
+        self.show();
+    }
+
     pub fn look(&mut self) {
         if self.engine.look() {
             self.show();

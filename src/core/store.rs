@@ -37,6 +37,11 @@ impl Home {
         self.0.join("plugins").join(format!("{lane}-{}.plist", slot + 1))
     }
 
+    /// The filter that was measured from a plugin.
+    pub fn plugin_filter(&self, lane: &str, slot: usize) -> PathBuf {
+        self.plugin_state(lane, slot).with_extension("filter")
+    }
+
     /// The lock that keeps a second copy from running. Held as long as the file is open.
     pub fn lock(&self) -> Result<Option<File>, String> {
         let path = self.0.join("lock");

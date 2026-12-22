@@ -94,7 +94,7 @@ fn kaiser(i: usize, n: usize, beta: f64) -> f64 {
     bessel(beta * (1.0 - x * x).max(0.0).sqrt()) / bessel(beta)
 }
 
-pub fn fft(re: &mut [f64], im: &mut [f64]) {
+fn fft(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
     let bits = n.trailing_zeros();
     for i in 0..n {

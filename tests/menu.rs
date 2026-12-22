@@ -35,11 +35,11 @@ fn lane(name: &str, state: LaneState, plugins: Vec<PluginView>) -> LaneView {
 }
 
 fn soundid(bypass: bool) -> PluginView {
-    PluginView { bypass, loaded: Some(Ok("SoundID Reference".into())) }
+    PluginView { bypass, loaded: Some(Ok("SoundID Reference".into())), refused: None }
 }
 
 fn failed(reason: Reason) -> PluginView {
-    PluginView { bypass: false, loaded: Some(Err(reason)) }
+    PluginView { bypass: false, loaded: Some(Err(reason)), refused: None }
 }
 
 fn missing_plugin() -> Reason {
@@ -158,7 +158,7 @@ fn dropouts_and_missing_outputs() {
 
 #[test]
 fn several_plugins() {
-    let two = |bypass| PluginView { bypass, loaded: Some(Ok("EQ".into())) };
+    let two = |bypass| PluginView { bypass, loaded: Some(Ok("EQ".into())), refused: None };
     let lanes = vec![lane("Speakers", running(0, vec![]), vec![soundid(false), two(true)])];
     let mut view = view(lanes);
     let expected = "\
@@ -188,7 +188,7 @@ fn several_plugins() {
         lane(
             "L",
             LaneState::Waiting(Reason::NotConnected("X".into())),
-            vec![PluginView { bypass: false, loaded: None }],
+            vec![PluginView { bypass: false, loaded: None, refused: None }],
         ),
     ];
     view.dropouts = None;

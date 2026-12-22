@@ -9,8 +9,10 @@ use common::host::*;
 use common::sine;
 use common::window::{has_window_server, window};
 use lowline::core::config::PluginId;
+use lowline::core::filter::Convolver;
 use lowline::core::graph::Processor;
 use lowline::core::link::Side;
+use lowline::core::measure::{block, measure};
 use lowline::core::util::Planar;
 use lowline::mac::au::{Format, Instance, state_owner};
 use std::sync::atomic::Ordering::Relaxed;
@@ -38,6 +40,7 @@ fn main() {
         ("blocks", rates_and_block_sizes),
         ("latency", latency_is_the_measured_delay),
         ("bypass", bypass_is_exact_and_smooth),
+        ("filter", its_filter_replaces_it),
         ("memory", unloading_frees_everything),
         ("time", time_per_block),
     ];
@@ -236,6 +239,38 @@ fn bypass_is_exact_and_smooth() {
     println!("largest step while switching {all:.4}, in the tone itself {tone:.4}");
     assert!(all < 0.014);
     assert_eq!(rig.stats.plugin_errors.load(Relaxed), 0);
+}
+
+/// The measured filter sounds the same as the plugin, in all its phase modes and at every rate.
+fn its_filter_replaces_it() {
+    let (id, state) = saved();
+    // The number of the phase mode stands in the state as text: zero latency, linear phase, mixed.
+    let name = b"filterType&quot;:";
+    let place = state.windows(name.len()).position(|w| w == name).expect("no phase mode") + name.len();
+    for mode in *b"234" {
+        let mut state = state.clone();
+        state[place] = mode;
+        for rate in [44_100.0, 48_000.0, 96_000.0] {
+            let mut plugin = open(id);
+            plugin.set_state(&state).unwrap();
+            let mut processor = plugin.prepare(stereo(rate, block())).unwrap();
+            let (filter, error) = measure(processor.as_mut(), 2, rate, || run_loop(0.2)).unwrap();
+            println!(
+                "mode {} at {rate} Hz: {error:.0} dB off, {} taps, delay {:.1} ms",
+                char::from(mode),
+                filter.length(),
+                plugin.latency() * 1000.0,
+            );
+            assert!(error < -120.0 && filter.length() > 1000);
+            // Another signal and other blocks than those of the measurement, and far too loud.
+            let loud = noise(2, 96_000, 4.0);
+            let real = render(processor.as_mut(), &loud, 2, &[512, 15, 1, 16]);
+            let copy = render(&mut Convolver::new(&filter), &loud, 2, &[16]);
+            // The plugin still holds the end of the measurement.
+            let start = filter.length();
+            (0..2).for_each(|c| assert!(difference(&copy[c][start..], &real[c][start..]) < -110.0));
+        }
+    }
 }
 
 fn unloading_frees_everything() {

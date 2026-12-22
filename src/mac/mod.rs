@@ -5,6 +5,7 @@ pub mod au;
 pub mod editor;
 pub mod engine;
 pub mod events;
+pub mod freeze;
 pub mod hal;
 pub mod login;
 pub mod permission;

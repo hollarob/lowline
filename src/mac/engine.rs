@@ -4,16 +4,20 @@ use super::app::{self, App};
 use super::au::{self, Format, Instance};
 use super::editor::{self, Editor, generic_view, request_view};
 use super::events;
+use super::freeze::{self, Freeze, SOUNDID};
 use super::hal::{self, Listener};
 use super::permission::{self, Permission};
 use super::stream::Stream;
 use crate::core::build::{self, Stage};
 use crate::core::config::{Config, Edit, PluginId};
+use crate::core::filter::{Convolver, Filter};
+use crate::core::graph::Processor;
 use crate::core::link::Side;
 use crate::core::menu::{DeviceView, LaneView, PluginView, Problem, View};
 use crate::core::plan::*;
 use crate::core::stats::{DeviceStats, LaneStats};
 use crate::core::store::{self, Home};
+use crate::core::swap::Swap;
 use crate::core::watch::{Retry, Watch};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,14 +34,25 @@ const LOOK: Duration = Duration::from_millis(50);
 /// bar program had a gap of 1.4 to 1.8 ms.
 const SETTLE: Duration = Duration::from_millis(300);
 const SAVE_EVERY: Duration = Duration::from_secs(60);
+/// How often to look while a filter is measured or replaces its plugin.
+const TEND: Duration = Duration::from_millis(100);
+/// What a plugin hears before it takes over from its filter, in seconds. Longer than any filter it has.
+const WARM: f64 = 0.5;
 
 /// A lane and the place in its chain.
 pub type SlotKey = (String, usize);
 
 enum Loading {
     Pending,
-    Ready { editor: Option<Editor>, instance: Instance },
+    Ready {
+        editor: Option<Editor>,
+        instance: Instance,
+    },
     Failed(Reason),
+    /// Its filter plays without it.
+    Frozen {
+        name: String,
+    },
 }
 
 struct Plugin {
@@ -47,9 +62,26 @@ struct Plugin {
     loading: Loading,
     bypass: Arc<AtomicBool>,
     loaded: Instant,
+    /// Its window was asked for and is not there yet.
+    opening: bool,
     /// The settings on disk, while the user may be changing them in the window, and after that until
     /// they are written.
     saved: Option<Vec<u8>>,
+    /// Only for the plugin whose filter is measured.
+    freeze: Option<Freeze>,
+}
+
+impl Plugin {
+    fn has_editor(&self) -> bool {
+        matches!(&self.loading, Loading::Ready { editor: Some(_), .. })
+    }
+
+    /// The filter that should play now instead of the plugin.
+    fn filter(&self) -> Option<Arc<Filter>> {
+        // While the window is open, the user wants to hear what changes there.
+        let is_opening = matches!(&self.loading, Loading::Ready { .. }) && self.opening;
+        self.freeze.as_ref()?.filter.clone().filter(|_| !self.has_editor() && !is_opening)
+    }
 }
 
 struct RunningDevice {
@@ -99,6 +131,9 @@ pub struct Engine {
     looking: bool,
     watching: bool,
     saving: bool,
+    tending: bool,
+    /// The plugin whose filter is measured.
+    frozen: PluginId,
 }
 
 impl Engine {
@@ -127,6 +162,8 @@ impl Engine {
             looking: false,
             watching: false,
             saving: false,
+            tending: false,
+            frozen: SOUNDID,
         }
     }
 
@@ -222,6 +259,7 @@ impl Engine {
         }
         self.start_looking();
         self.start_watchdog();
+        self.start_tending();
     }
 
     fn listen_to_system(&mut self) {
@@ -308,7 +346,8 @@ impl Engine {
             Permission::Denied => return Err(Reason::AccessDenied),
         }
         for (slot, plugin) in spec.plugins.iter().enumerate() {
-            self.load(&(lane.to_string(), slot), plugin.id)?;
+            let rate = self.infos.iter().find(|d| d.uid == spec.clock).map_or(0.0, |d| d.rate);
+            self.load(&(lane.to_string(), slot), plugin, rate)?;
         }
         Ok(())
     }
@@ -436,10 +475,10 @@ impl Engine {
             Some(Side { rate: device.spec.rate, frames: device.spec.buffer as usize })
         };
         let clock = side(&spec.clock).ok_or("its device is not running")?;
+        let id = self.number();
         let mut stages: Vec<Stage> = Vec::new();
         for (slot, plugin) in spec.plugins.iter().enumerate() {
-            let loaded = self.plugins.get_mut(&(name.to_string(), slot));
-            let Some(Plugin { loading: Loading::Ready { instance, .. }, bypass, .. }) = loaded else {
+            let Some(loaded) = self.plugins.get_mut(&(name.to_string(), slot)) else {
                 return Err("a plugin is not loaded".into());
             };
             let format = Format {
@@ -448,9 +487,22 @@ impl Engine {
                 channels_out: plugin.channels_out,
                 frames: clock.frames,
             };
-            let processor = instance.prepare(format);
-            let processor = processor.map_err(|e| Reason::PluginRefuses(instance.name().to_string(), e))?;
-            stages.push((processor, bypass.clone()));
+            let filter = loaded.filter();
+            let mut processor: Box<dyn Processor> = match (&filter, &mut loaded.loading) {
+                (Some(filter), _) => Box::new(Convolver::new(filter)),
+                (None, Loading::Ready { instance, .. }) => {
+                    let processor = instance.prepare(format);
+                    processor.map_err(|e| Reason::PluginRefuses(instance.name().to_string(), e))?
+                }
+                _ => return Err("a plugin is not loaded".into()),
+            };
+            if let Some(freeze) = &mut loaded.freeze {
+                let (swap, handle) = Swap::new(processor, plugin.channels_out, clock.frames, clock.rate);
+                processor = Box::new(swap);
+                freeze.swap = Some((id, handle));
+                (freeze.plays_filter, freeze.in_flight) = (filter.is_some(), false);
+            }
+            stages.push((processor, loaded.bypass.clone()));
         }
         let stats = Arc::new(LaneStats::default());
         let sides: Vec<(String, Side)> = self
@@ -459,7 +511,6 @@ impl Engine {
             .map(|d| (d.spec.uid.clone(), Side { rate: d.spec.rate, frames: d.spec.buffer as usize }))
             .collect();
         let side = |uid: &str| sides.iter().find(|s| s.0 == uid).map(|s| s.1);
-        let id = self.number();
         let built = build::build(id, &spec, side, stages, &stats)?;
         for (uid, node) in built.captures.into_iter().chain(built.lane) {
             let device = self.devices.iter_mut().find(|d| d.spec.uid == uid);
@@ -589,48 +640,62 @@ impl Engine {
         }
     }
 
-    fn load(&mut self, key: &SlotKey, id: PluginId) -> Result<(), Reason> {
+    fn load(&mut self, key: &SlotKey, wanted: &PluginSpec, rate: f64) -> Result<(), Reason> {
+        let id = wanted.id;
+        if id == self.frozen {
+            self.find_filter(key, wanted, rate);
+        }
         if !self.plugins.contains_key(key) {
             let ticket = self.number();
             let bypass =
                 self.config.lane(&key.0).and_then(|l| l.plugins.get(key.1)).is_some_and(|p| p.bypass);
             let bypass = Arc::new(AtomicBool::new(bypass));
-            let plugin =
-                Plugin { id, ticket, loading: Loading::Pending, bypass, loaded: Instant::now(), saved: None };
+            let freeze = (id == self.frozen).then(Freeze::default);
+            let (loading, loaded) = (Loading::Pending, Instant::now());
+            let plugin = Plugin { id, ticket, loading, bypass, loaded, opening: false, saved: None, freeze };
             self.plugins.insert(key.clone(), plugin);
-            // The usual plugins answer before `open` returns, others on another thread.
-            let answer = Arc::new(std::sync::Mutex::new((None, true)));
-            let (late, slot) = (answer.clone(), key.clone());
-            Instance::open(
-                id,
-                Box::new(move |result| {
-                    let mut answer = late.lock().unwrap_or_else(|e| e.into_inner());
-                    if answer.1 {
-                        answer.0 = Some(result);
-                        return;
-                    }
-                    events::on_main(move || {
-                        app::with(move |app| {
-                            app.engine.plugin_loaded(&slot, ticket, result);
-                            app.reconcile();
-                        });
-                    });
-                }),
-            );
-            let direct = {
-                let mut answer = answer.lock().unwrap_or_else(|e| e.into_inner());
-                answer.1 = false;
-                answer.0.take()
-            };
-            if let Some(result) = direct {
-                self.plugin_loaded(key, ticket, result);
-            }
+            self.open_plugin(key, id, ticket);
         }
-        let settled = self.plugins.get(key).is_some_and(|p| p.loaded.elapsed() >= SETTLE);
-        match self.plugins.get(key).map(|p| &p.loading) {
-            Some(Loading::Ready { .. }) if settled => Ok(()),
-            Some(Loading::Failed(reason)) => Err(reason.clone()),
+        let Some(plugin) = self.plugins.get(key) else { return Err(Reason::PluginLoading) };
+        if plugin.filter().is_some() {
+            // Also while the plugin is loaded again for its window, or if that fails.
+            return Ok(());
+        }
+        let settled = plugin.loaded.elapsed() >= SETTLE;
+        match &plugin.loading {
+            Loading::Ready { .. } if settled => Ok(()),
+            Loading::Failed(reason) => Err(reason.clone()),
             _ => Err(Reason::PluginLoading),
+        }
+    }
+
+    fn open_plugin(&mut self, key: &SlotKey, id: PluginId, ticket: u64) {
+        // The usual plugins answer before `open` returns, others on another thread.
+        let answer = Arc::new(std::sync::Mutex::new((None, true)));
+        let (late, slot) = (answer.clone(), key.clone());
+        Instance::open(
+            id,
+            Box::new(move |result| {
+                let mut answer = late.lock().unwrap_or_else(|e| e.into_inner());
+                if answer.1 {
+                    answer.0 = Some(result);
+                    return;
+                }
+                events::on_main(move || {
+                    app::with(move |app| {
+                        app.engine.plugin_loaded(&slot, ticket, result);
+                        app.reconcile();
+                    });
+                });
+            }),
+        );
+        let direct = {
+            let mut answer = answer.lock().unwrap_or_else(|e| e.into_inner());
+            answer.1 = false;
+            answer.0.take()
+        };
+        if let Some(result) = direct {
+            self.plugin_loaded(key, ticket, result);
         }
     }
 
@@ -673,10 +738,18 @@ impl Engine {
 
     pub fn open_editor(&mut self, key: &SlotKey) {
         let Some(plugin) = self.plugins.get_mut(key) else { return };
+        if let Loading::Frozen { .. } = plugin.loading {
+            // The filter goes on until the plugin is ready to take over.
+            plugin.loading = Loading::Pending;
+            let (id, ticket) = (plugin.id, plugin.ticket);
+            self.open_plugin(key, id, ticket);
+        }
+        let Some(plugin) = self.plugins.get_mut(key) else { return };
         let Loading::Ready { editor, instance } = &mut plugin.loading else { return };
         if let Some(editor) = editor {
             return editor.front();
         }
+        plugin.opening = true;
         let (key, ticket) = (key.clone(), plugin.ticket);
         request_view(instance, move |view| {
             let (key, view) = (key.clone(), super::app::MainOnly(view));
@@ -689,6 +762,7 @@ impl Engine {
 
     fn show_editor(&mut self, key: &SlotKey, ticket: u64, view: Option<editor::PluginView>) {
         let Some(plugin) = self.plugins.get_mut(key).filter(|p| p.ticket == ticket) else { return };
+        plugin.opening = false;
         let Loading::Ready { editor, instance } = &mut plugin.loading else { return };
         if editor.is_some() {
             return;
@@ -709,6 +783,7 @@ impl Engine {
             self.saving = true;
             events::on_main_after(SAVE_EVERY, || app::with(App::save_open));
         }
+        self.start_tending();
     }
 
     fn editor_closed(&mut self, key: &SlotKey) {
@@ -720,6 +795,10 @@ impl Engine {
                 *saved = None;
             }
         }
+        if let Some(freeze) = self.plugins.get_mut(key).and_then(|p| p.freeze.as_mut()) {
+            freeze.forget();
+        }
+        self.start_tending();
     }
 
     /// Runs every minute as long as a plugin window is open or settings could not be written.
@@ -739,6 +818,7 @@ impl Engine {
         if self.saving {
             events::on_main_after(SAVE_EVERY, || app::with(App::save_open));
         }
+        self.start_tending();
     }
 
     /// Writes the settings of a plugin whose window is or was open, if they have changed. Without a
@@ -767,6 +847,182 @@ impl Engine {
             }
         };
         written
+    }
+
+    // ---- The filter instead of its plugin ------------------------------------------------------
+
+    /// What the filter of a plugin depends on, besides the sample rate. None if the plugin is missing.
+    fn fingerprint(&self, key: &SlotKey, id: PluginId) -> Option<(u64, au::PluginInfo)> {
+        let info = au::find(id)?;
+        let state = std::fs::read(self.home.plugin_state(&key.0, key.1)).unwrap_or_default();
+        Some((freeze::fingerprint(&state, &info.version), info))
+    }
+
+    /// The filter on disk, if it was measured with the current settings.
+    fn stored_filter(
+        &self,
+        key: &SlotKey,
+        fingerprint: u64,
+        channels: usize,
+        rate: f64,
+    ) -> Option<Arc<Filter>> {
+        let bytes = std::fs::read(self.home.plugin_filter(&key.0, key.1)).ok()?;
+        let filter = Filter::from_bytes(&bytes)?;
+        let fits = filter.fingerprint == fingerprint && filter.channels == channels && filter.rate == rate;
+        fits.then(|| Arc::new(filter))
+    }
+
+    /// Before a lane starts: its plugin need not be loaded if the filter is known.
+    fn find_filter(&mut self, key: &SlotKey, wanted: &PluginSpec, rate: f64) {
+        let fits = |f: &Filter| f.rate == rate && f.channels == wanted.channels_in;
+        if let Some(plugin) = self.plugins.get_mut(key)
+            && let Some(freeze) = &mut plugin.freeze
+        {
+            if freeze.filter.as_ref().is_none_or(|f| fits(f)) {
+                return;
+            }
+            freeze.forget();
+            if !matches!(plugin.loading, Loading::Frozen { .. }) {
+                return;
+            }
+            self.plugins.remove(key);
+        }
+        if wanted.channels_in != wanted.channels_out {
+            return;
+        }
+        let Some((fingerprint, info)) = self.fingerprint(key, wanted.id) else { return };
+        let filter = self.stored_filter(key, fingerprint, wanted.channels_in, rate);
+        let Some(filter) = filter else { return };
+        let bypass = self.config.lane(&key.0).and_then(|l| l.plugins.get(key.1)).is_some_and(|p| p.bypass);
+        let name = info.name.split_once(": ").map_or(info.name.as_str(), |(_, name)| name).to_string();
+        let plugin = Plugin {
+            id: wanted.id,
+            ticket: self.number(),
+            loading: Loading::Frozen { name },
+            bypass: Arc::new(AtomicBool::new(bypass)),
+            loaded: Instant::now(),
+            opening: false,
+            saved: None,
+            freeze: Some(Freeze { filter: Some(filter), ..Freeze::default() }),
+        };
+        self.plugins.insert(key.clone(), plugin);
+    }
+
+    fn start_tending(&mut self) {
+        if !self.tending && self.plugins.values().any(|p| p.freeze.is_some()) {
+            self.tending = true;
+            events::on_main_after(TEND, || app::with(App::tend));
+        }
+    }
+
+    /// Brings what plays in line with the settings: measures the filter, puts it in the place of the
+    /// plugin, and unloads that; or the other way round when its window opens. Ends when there is
+    /// nothing left to do.
+    pub fn tend(&mut self) {
+        self.tending = false;
+        let keys: Vec<SlotKey> =
+            self.plugins.iter().filter(|(_, p)| p.freeze.is_some()).map(|(key, _)| key.clone()).collect();
+        let more = keys.iter().fold(false, |more, key| self.tend_one(key) | more);
+        if more {
+            self.start_tending();
+        }
+    }
+
+    /// True if it has to be looked at again.
+    fn tend_one(&mut self, key: &SlotKey) -> bool {
+        let Some(lane) = self.lanes.iter().find(|l| l.name == key.0) else { return false };
+        let Some(wanted) = lane.spec.plugins.get(key.1).cloned() else { return false };
+        let Some(device) = self.devices.iter().find(|d| d.spec.uid == lane.spec.clock) else { return false };
+        let (lane, rate, frames) = (lane.id, device.spec.rate, device.spec.buffer as usize);
+        let (channels, path) = (wanted.channels_in, self.home.plugin_filter(&key.0, key.1));
+
+        let Some(plugin) = self.plugins.get_mut(key) else { return false };
+        let is_idle = plugin.saved.is_none() && !plugin.opening && !plugin.has_editor();
+        let is_settled = plugin.loaded.elapsed() >= SETTLE;
+        let Some(freeze) = &mut plugin.freeze else { return false };
+        if let Some(result) = freeze.take_result() {
+            match result {
+                // It may have been measured with settings that were changed since.
+                Ok(_) if !is_idle => {}
+                Ok(mut filter) => {
+                    let Some((fingerprint, _)) = self.fingerprint(key, wanted.id) else { return false };
+                    filter.fingerprint = fingerprint;
+                    let title = "The filter is not saved";
+                    let text = "It is measured again at the next start. Check the free space on the disk.";
+                    match store::write(&path, &filter.to_bytes(), false) {
+                        Ok(()) => self.problems.remove("filter"),
+                        Err(e) => self.problems.insert("filter", Problem::new(title, text, e.to_string())),
+                    };
+                    if let Some(freeze) = self.plugins.get_mut(key).and_then(|p| p.freeze.as_mut()) {
+                        freeze.filter = Some(Arc::new(filter));
+                    }
+                }
+                Err(why) => freeze.failed(why),
+            }
+            return true;
+        }
+        if is_idle && is_settled && freeze.is_unknown() && channels == wanted.channels_out {
+            let Some((fingerprint, _)) = self.fingerprint(key, wanted.id) else { return false };
+            let stored = self.stored_filter(key, fingerprint, channels, rate);
+            let state = std::fs::read(self.home.plugin_state(&key.0, key.1)).ok();
+            let Some(freeze) = self.plugins.get_mut(key).and_then(|p| p.freeze.as_mut()) else {
+                return false;
+            };
+            if stored.is_some() {
+                freeze.filter = stored;
+            } else {
+                match freeze::start(wanted.id, state.as_deref(), channels, rate) {
+                    Ok(receiver) => freeze.measuring = Some(receiver),
+                    Err(why) => freeze.failed(why),
+                }
+            }
+            return true;
+        }
+
+        let filter = plugin.filter();
+        let Some(freeze) = &mut plugin.freeze else { return false };
+        let busy = freeze.measuring.is_some();
+        let Some((_, handle)) = freeze.swap.as_mut().filter(|(id, _)| *id == lane) else { return busy };
+        if freeze.in_flight {
+            // What comes back is freed here: a filter, or the part of the plugin that processes audio.
+            freeze.in_flight = handle.take_old().is_none();
+            return true;
+        }
+        match (&filter, &mut plugin.loading) {
+            (Some(filter), _) if !freeze.plays_filter => {
+                if handle.replace(Box::new(Convolver::new(filter)), filter.length()) {
+                    (freeze.plays_filter, freeze.in_flight) = (true, true);
+                }
+                true
+            }
+            (Some(_), Loading::Ready { instance, .. }) => {
+                let name = instance.name().to_string();
+                plugin.loading = Loading::Frozen { name };
+                false
+            }
+            (None, Loading::Ready { instance, .. }) if freeze.plays_filter => {
+                if !is_settled {
+                    return true;
+                }
+                let format =
+                    Format { rate, channels_in: channels, channels_out: wanted.channels_out, frames };
+                match instance.prepare(format) {
+                    Ok(processor) => {
+                        if handle.replace(processor, (WARM * rate) as usize) {
+                            (freeze.plays_filter, freeze.in_flight) = (false, true);
+                        }
+                    }
+                    Err(e) => {
+                        // The filter goes on. It is right until something is changed in the window.
+                        eprintln!("{}: {e}", instance.name());
+                        return busy;
+                    }
+                }
+                true
+            }
+            (None, _) => busy,
+            _ => busy || plugin.opening,
+        }
     }
 
     // ---- What the menu shows -------------------------------------------------------------------
@@ -810,7 +1066,7 @@ impl Engine {
         let delay: f64 = plugins
             .map(|(_, p)| match &p.loading {
                 Loading::Ready { instance, .. } => instance.latency(),
-                _ => 0.0,
+                _ => p.filter().map_or(0.0, |f| f.latency),
             })
             .sum();
         let seconds = build::latency(&lane.spec, &self.infos).unwrap_or(0.0) + delay;
@@ -841,10 +1097,12 @@ impl Engine {
             let plugins = lane.plugins.iter().enumerate().map(|(slot, plugin)| {
                 let loaded = self.plugins.get(&(name.clone(), slot)).map(|p| match &p.loading {
                     Loading::Ready { instance, .. } => Ok(instance.name().to_string()),
+                    Loading::Frozen { name } => Ok(name.clone()),
                     Loading::Pending => Err(Reason::PluginLoading),
                     Loading::Failed(reason) => Err(reason.clone()),
                 });
-                PluginView { bypass: plugin.bypass, loaded }
+                let known = self.plugins.get(&(name.clone(), slot)).and_then(|p| p.freeze.as_ref());
+                PluginView { bypass: plugin.bypass, loaded, refused: known.and_then(|f| f.refused.clone()) }
             });
             let plugins = plugins.collect();
             Some(LaneView { name, on: lane.enabled && !self.paused, state, plugins })
@@ -1099,7 +1357,9 @@ mod tests {
         let (a, b): (SlotKey, SlotKey) = (("A".into(), 0), ("B".into(), 0));
         for key in [&a, &b] {
             // As if its window had been open and something had changed.
-            assert_eq!(engine.load(key, id), Err(Reason::PluginLoading), "it needs a moment");
+            let wanted = PluginSpec { id, channels_in: 2, channels_out: 2 };
+            let loaded = engine.load(key, &wanted, 48_000.0);
+            assert_eq!(loaded, Err(Reason::PluginLoading), "it needs a moment");
             engine.plugins.get_mut(key).unwrap().saved = Some(Vec::new());
         }
         // A folder in the place of the file.
@@ -1118,5 +1378,133 @@ mod tests {
         engine.update_plugins();
         assert!(engine.problems().count() == 0 && engine.plugins.is_empty());
         std::fs::remove_dir_all(engine.home.path()).unwrap();
+    }
+
+    const LOWPASS: PluginId =
+        PluginId([u32::from_be_bytes(*b"aufx"), u32::from_be_bytes(*b"lpas"), u32::from_be_bytes(*b"appl")]);
+
+    impl Engine {
+        fn plugin(&self) -> &Plugin {
+            &self.plugins[&("A".to_string(), 0)]
+        }
+
+        fn is_frozen(&self) -> bool {
+            matches!(self.plugin().loading, Loading::Frozen { .. })
+        }
+
+        fn plays_filter(&self) -> bool {
+            self.plugin().freeze.as_ref().is_some_and(|f| f.plays_filter && !f.in_flight)
+        }
+
+        fn tend_until(&mut self, what: &str, is_so: impl Fn(&Engine) -> bool) {
+            let begin = Instant::now();
+            while !is_so(self) {
+                assert!(begin.elapsed() < Duration::from_secs(20), "not reached: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+                self.tend();
+            }
+        }
+
+        /// As a lane is started by a look at the plan.
+        fn start_with_plugin(&mut self) {
+            let wanted = PluginSpec { id: self.frozen, channels_in: 2, channels_out: 2 };
+            let begin = Instant::now();
+            while let Err(reason) = self.load(&("A".into(), 0), &wanted, 48_000.0) {
+                assert!(
+                    reason == Reason::PluginLoading && begin.elapsed() < Duration::from_secs(20),
+                    "{reason}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let taps = [0, 1].map(|c| OutputTap { lane: c, device: c, gain: 1.0 });
+            let spec = LaneSpec {
+                clock: "X".into(),
+                channels: 2,
+                local_inputs: [0, 1].map(|c| InputTap { lane: c, device: 0 }).to_vec(),
+                remote_inputs: vec![],
+                plugins: vec![wanted],
+                local_outputs: taps.to_vec(),
+                remote_outputs: vec![],
+                margin_ms: 1.0,
+            };
+            self.start_lane("A", spec).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_filter_takes_the_place_of_its_plugin() {
+        let mut engine = engine("freeze");
+        engine.frozen = LOWPASS;
+        engine.add_device(X, "X");
+        let _x = engine.pump("X");
+        let (state, file) = (engine.home.plugin_state("A", 0), engine.home.plugin_filter("A", 0));
+        engine.start_with_plugin();
+        assert!(!engine.plays_filter(), "nothing is known about it yet");
+        engine.tend_until("the filter plays alone", |e| e.is_frozen() && e.plays_filter());
+        let measured = std::fs::read(&file).unwrap();
+        assert!(Filter::from_bytes(&measured).unwrap().paths.len() == 2);
+        assert_eq!(engine.lanes.len(), 1);
+        assert_eq!(engine.lanes[0].stats.plugin_errors.load(Relaxed), 0);
+
+        // The next start needs no plugin.
+        engine.stop_lane_of("A");
+        engine.plugins.clear();
+        engine.start_with_plugin();
+        assert!(engine.is_frozen() && engine.plays_filter());
+
+        // Its window opens: the lane goes on, and the plugin plays again. Closed without a change, the known
+        // filter comes back.
+        let (key, ticket) = (("A".to_string(), 0), engine.plugin().ticket);
+        let open = |engine: &mut Engine| {
+            engine.plugins.get_mut(&key).unwrap().loading = Loading::Pending;
+            engine.open_plugin(&key, LOWPASS, ticket);
+            engine.plugins.get_mut(&key).unwrap().opening = true;
+            engine.tend_until("the plugin plays", |e| {
+                e.plugin().freeze.as_ref().is_some_and(|f| !f.plays_filter && !f.in_flight)
+            });
+        };
+        open(&mut engine);
+        engine.plugins.get_mut(&key).unwrap().opening = false;
+        engine.editor_closed(&key);
+        engine.tend_until("the filter plays again", |e| e.is_frozen() && e.plays_filter());
+        assert_eq!(std::fs::read(&file).unwrap(), measured, "nothing has changed");
+
+        // Now with a change of the cutoff frequency.
+        open(&mut engine);
+        let plugin = engine.plugins.get_mut(&key).unwrap();
+        let Loading::Ready { instance, .. } = &plugin.loading else { panic!("it is not loaded") };
+        plugin.saved = Some(instance.state().unwrap());
+        // SAFETY: a plain call on a living plugin.
+        let code = unsafe { objc2_audio_toolbox::AudioUnitSetParameter(instance.unit(), 0, 0, 0, 500.0, 0) };
+        assert_eq!(code, 0);
+        plugin.opening = false;
+        engine.editor_closed(&key);
+        assert!(state.exists());
+        engine.tend_until("the new filter plays", |e| e.is_frozen() && e.plays_filter());
+        assert_ne!(std::fs::read(&file).unwrap(), measured, "the old filter plays on");
+        assert_eq!(engine.lanes[0].stats.plugin_errors.load(Relaxed), 0);
+
+        // A damaged file, or one of other settings, is not used.
+        for bytes in [measured.clone(), vec![1, 2, 3]] {
+            engine.stop_lane_of("A");
+            engine.plugins.clear();
+            std::fs::write(&file, bytes).unwrap();
+            engine.start_with_plugin();
+            assert!(!engine.plays_filter());
+        }
+        std::fs::remove_dir_all(engine.home.path()).unwrap();
+    }
+
+    #[test]
+    fn a_plugin_that_is_no_filter_runs_itself() {
+        let mut engine = engine("refuse");
+        engine.frozen = PluginId::parse("aufx/dcmp/appl").unwrap(); // A compressor.
+        engine.add_device(X, "X");
+        let _x = engine.pump("X");
+        engine.start_with_plugin();
+        engine.tend_until("it gives up", |e| e.plugin().freeze.as_ref().unwrap().refused.is_some());
+        assert!(!engine.plays_filter() && matches!(engine.plugin().loading, Loading::Ready { .. }));
+        assert!(!engine.home.plugin_filter("A", 0).exists());
+        std::fs::remove_dir_all(engine.home.path()).ok();
     }
 }

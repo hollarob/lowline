@@ -75,7 +75,7 @@ pub fn measure(
 }
 
 /// The largest difference of all channels, with quiet sound and with sound at full level.
-fn compare(processor: &mut dyn Processor, filter: &Filter) -> Result<f64, String> {
+pub fn compare(processor: &mut dyn Processor, filter: &Filter) -> Result<f64, String> {
     let mut worst = f64::MIN;
     for level in [0.01, 1.0] {
         // Silence first, so that nothing is left of what was played before.
