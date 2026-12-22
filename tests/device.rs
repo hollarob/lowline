@@ -118,7 +118,9 @@ fn add(
     outputs: &[usize],
     processor: impl Processor + 'static,
 ) {
-    let channels = inputs.len().max(1);
+    // Every lane has an input. A source does not listen to it.
+    let inputs = if inputs.is_empty() { &[0] } else { inputs };
+    let channels = inputs.len();
     let tap = |(lane, &device): (usize, &usize)| InputTap { lane, device };
     let out = |(lane, &device): (usize, &usize)| OutputTap { lane, device, gain: 1.0 };
     let plugin = PluginId::parse("aufx/test/Test").unwrap();
