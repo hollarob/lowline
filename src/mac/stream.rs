@@ -17,6 +17,9 @@ use std::sync::atomic::{
 };
 use std::time::{Duration, Instant};
 
+/// A callback that has not come for so long will not come any more; the largest block takes 0.1 s.
+const DEAD: Duration = Duration::from_millis(250);
+
 /// What the callback owns.
 struct Run {
     graph: DeviceGraph,
@@ -47,6 +50,8 @@ pub struct Stream {
     object: u32,
     id: AudioDeviceIOProcID,
     shared: &'static Shared,
+    /// Blocks that overwrite everything the device may still play.
+    ring: u64,
     pub handle: Handle,
 }
 
@@ -72,7 +77,11 @@ impl Stream {
             stats: DeviceStats::default(),
         }));
         let context = std::ptr::from_ref(shared).cast_mut().cast::<c_void>();
-        let mut stream = Self { object: spec.object, id: None, shared, handle };
+        // If a device does not tell, more than any known one has.
+        let ring = hal::get::<u32>(spec.object, hal::RING, hal::GLOBAL).filter(|r| *r > 0).unwrap_or(16_384);
+        // Two more blocks are on their way when a callback returns.
+        let ring = u64::from(ring.div_ceil(spec.buffer.max(1))) + 3;
+        let mut stream = Self { object: spec.object, id: None, shared, ring, handle };
         // SAFETY: `context` stays valid forever; the callback treats it as `&Shared`.
         unsafe {
             let id = NonNull::from(&mut stream.id);
@@ -95,9 +104,26 @@ impl Stream {
         &self.shared.stats
     }
 
+    /// Waits until the silence after the last lane has reached every part of the device's ring
+    /// buffer. A device that stops earlier cuts off the fade-out, and often plays a block of old sound
+    /// from the ring's previous round. Takes about 0.25 s, and no longer than `DEAD` if the device is gone.
+    fn drain(&self) {
+        let blocks = || self.shared.stats.blocks.load(Relaxed);
+        let end = blocks() + self.ring;
+        let (mut last, mut since) = (blocks(), Instant::now());
+        while last < end && since.elapsed() < DEAD {
+            std::thread::sleep(Duration::from_millis(5));
+            let now = blocks();
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+        }
+    }
+
     /// Ends the callback and returns the nodes it still had. Errors do not matter here: the
     /// device may be gone already.
     pub fn stop(self) -> Vec<Box<Node>> {
+        self.drain();
         let context = std::ptr::from_ref(self.shared).cast_mut().cast::<c_void>();
         // SAFETY: the same values as in `start`.
         unsafe {

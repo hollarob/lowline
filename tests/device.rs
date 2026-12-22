@@ -268,39 +268,64 @@ fn exact(looped: &Loop) {
     );
 }
 
-/// Switches the lane off through the file while it plays. Once it has faded out, nothing may follow.
+/// Where a sine is interrupted: begin and length of each run of at least 8 zeros between sound. The
+/// sine alone is never exactly zero twice in a row.
+fn gaps(signal: &[f32]) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut last = None;
+    for (i, _) in signal.iter().enumerate().filter(|(_, x)| **x != 0.0) {
+        if let Some(last) = last.replace(i)
+            && i - last > 8
+        {
+            found.push((last + 1, i - last - 1));
+        }
+    }
+    found
+}
+
+/// Switches the lane on and off through the file while a sine plays. It must play without a gap in
+/// between, and nothing may follow after the fade-out.
 fn off(looped: &Loop, times: usize) {
     let mut program = Program::start(looped);
     let mut outside = Outside::start(looped, Signal::Sine(0));
-    let (mut late, mut largest) = (Vec::new(), 0.0f32);
+    let (mut faults, mut outer, mut largest) = (0, 0, 0.0f32);
+    seconds(0.3);
+    outside.take();
     for round in 0..times {
         seconds(0.3);
         program.switch(false);
         seconds(0.4);
-        let signal: Vec<f32> = outside.take().iter().map(|x| x[1]).collect();
-        let begin = signal.iter().position(|x| x.abs() > 0.009).expect("it never played");
-        // The sine alone is never exactly zero for so long.
-        let quiet = signal[begin..].windows(32).position(|w| w.iter().all(|x| *x == 0.0));
-        let quiet = begin + quiet.expect("it still plays");
+        let recorded = outside.take();
+        let (sent, heard): (Vec<f32>, Vec<f32>) = recorded.iter().map(|x| (x[0], x[1])).unzip();
+        assert!(heard.iter().any(|x| x.abs() > 0.009), "it never played");
+        assert!(heard[heard.len() - 4096..].iter().all(|x| *x == 0.0), "it still plays");
         let step = |part: &[f32]| part.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
-        largest = largest.max(step(&signal[begin..]));
-        let rest = &signal[quiet..];
-        if let Some(first) = rest.iter().position(|x| *x != 0.0) {
-            let count = rest.iter().filter(|x| **x != 0.0).count();
-            let peak = rest.iter().fold(0.0f32, |a, x| a.max(x.abs()));
-            println!("  round {round}: {count} samples up to {peak:.5}, {first} after the fade-out");
-            late.push(round);
+        let (ours, theirs) = (gaps(&heard), gaps(&sent));
+        let end = heard.iter().rposition(|x| *x != 0.0).unwrap_or(0);
+        for (begin, length) in &ours {
+            println!(
+                "  round {round}: {length} zeros at {begin}, then sound for {}",
+                end - (begin + length) + 1
+            );
+        }
+        if theirs.is_empty() && step(&sent) < 0.0015 {
+            faults += ours.len();
+            largest = largest.max(step(&heard));
+        } else {
+            // The device or this process has failed, not the program.
+            println!("  round {round}: not counted, the sine itself has gaps {theirs:?}");
+            outer += 1;
         }
         program.switch(true);
     }
     outside.stream.stop();
     program.end();
     println!(
-        "off: {} frames, sound after the fade-out {} of {times}; largest step {largest:.6}",
+        "off: {} frames, faults {faults} in {times} rounds ({outer} not counted); largest step {largest:.6}",
         looped.device.buffer,
-        late.len()
     );
-    assert!(late.is_empty(), "old sound after the fade-out in rounds {late:?}");
+    assert_eq!(faults, 0, "gaps, or old sound after the fade-out");
+    assert!(outer * 20 <= times, "the measurement itself is not reliable");
     // The sine itself moves by 0.0013 per sample.
     assert!(largest < 0.0015, "a click of {largest}");
 }

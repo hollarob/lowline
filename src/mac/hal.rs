@@ -12,6 +12,9 @@ use std::ptr::{NonNull, null};
 pub const INPUT: u32 = kAudioObjectPropertyScopeInput;
 pub const OUTPUT: u32 = kAudioObjectPropertyScopeOutput;
 pub const GLOBAL: u32 = kAudioObjectPropertyScopeGlobal;
+/// The length of a device's ring buffer in frames. For drivers it is
+/// `kAudioDevicePropertyZeroTimeStampPeriod`; programs can read it as well.
+pub const RING: u32 = u32::from_be_bytes(*b"ring");
 pub const SYSTEM: u32 = kAudioObjectSystemObject as u32;
 
 pub fn address(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
