@@ -12,28 +12,29 @@ jobs:
   check:
     uses: ./.github/workflows/ci.yml
 
+  # Compiles nothing: no code of others runs next to the key.
   release:
     needs: check
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: write
       id-token: write
       attestations: write
     env:
       TAG: ${{ github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Lowline
+          path: built
+      - name: Unpack, and the tag fits the version
         run: |
-          version=$(sed -n 's/^ *RUST_VERSION: "\(.*\)"/\1/p' .github/workflows/ci.yml)
-          rustup toolchain install "$version" --profile minimal
-          rustup default "$version"
-      - name: The tag fits the version
-        run: test "$TAG" = "v$(cargo pkgid | sed 's/.*[#@]//')"
+          ditto -x -k built/Lowline.zip .
+          test "$TAG" = "v$(plutil -extract CFBundleShortVersionString raw Lowline.app/Contents/Info.plist)"
       - name: Unlock the certificate
         env:
           SIGNING_P12: ${{ secrets.SIGNING_P12 }}
@@ -49,19 +50,46 @@ jobs:
           rm "$RUNNER_TEMP/release.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
           security list-keychains -d user -s "$keychain"
-          identity=$(security find-identity -p codesigning "$keychain" | awk '/"Lowline"/{print $2; exit}')
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application: /{print $2; exit}')
           test -n "$identity"
           echo "LOWLINE_IDENTITY=$identity" >>"$GITHUB_ENV"
-      - run: scripts/bundle.sh
-      - name: Pack
+      - run: scripts/sign.sh Lowline.app "$LOWLINE_IDENTITY" --timestamp
+      - name: Notarise and pack
+        shell: bash
+        env:
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: |
-          codesign -d -r- target/bundle/Lowline.app 2>&1 | grep -i "certificate leaf = H\"$LOWLINE_IDENTITY\""
-          ditto -c -k --keepParent target/bundle/Lowline.app "Lowline-${TAG#v}.zip"
-          shasum -a 256 "Lowline-${TAG#v}.zip" | tee "Lowline-${TAG#v}.zip.sha256"
+          app=Lowline.app
+          zip="Lowline-${TAG#v}.zip"
+          # Signed by our team with a Developer ID, else macOS would ask for the microphone again.
+          developer_id="anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13]"
+          codesign --verify --strict -R="$developer_id and certificate leaf[subject.OU] = \"$TEAM_ID\"" "$app"
+          printf %s "$NOTARY_KEY" | base64 -d >"$RUNNER_TEMP/notary.p8"
+          key=(--key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
+          ditto -c -k --keepParent "$app" upload.zip
+          xcrun notarytool submit upload.zip "${key[@]}" --wait --timeout 40m --output-format json | tee result.json
+          xcrun notarytool log "$(plutil -extract id raw result.json)" "${key[@]}"
+          test "$(plutil -extract status raw result.json)" = Accepted
+          # Apple's confirmation goes into the app, so that the first start needs no network.
+          xcrun stapler staple "$app"
+          spctl --assess --type execute -vv "$app"
+          ditto -c -k --keepParent "$app" "$zip"
+          shasum -a 256 "$zip" | tee "$zip.sha256"
+      - name: Remove the keys
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/release.p12"
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: Lowline-*.zip
       - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.url | xargs gh api --jq .message >notes.md
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Lowline ${TAG#v}" --notes-file notes.md Lowline-*

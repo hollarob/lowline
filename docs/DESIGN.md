@@ -242,7 +242,7 @@ The same binary: `lowline devices`, `lowline plugins`, `lowline check [config]`,
 
 Reading any input, a loopback included, needs the microphone permission: `NSMicrophoneUsageDescription`, bundle id
 `io.github.hollarob.lowline`, `LSUIElement`. The app bundle is signed with a certificate, so that the permission survives an
-update: releases with one made for Lowline, own builds with an Apple Development certificate if there is one, else ad hoc
-([DEVELOPING.md](DEVELOPING.md)). No hardened runtime: third-party plugins must load. Without permission macOS delivers
+update: releases with a Developer ID and notarised by Apple, own builds with an Apple Development certificate if there is one, else ad hoc
+([DEVELOPING.md](DEVELOPING.md)). The hardened runtime has exceptions so that third-party plugins load. Without permission macOS delivers
 silence, so the program detects the state, opens no device without it, and shows it in the menu. macOS asks once, when a
 lane is switched on for the first time.

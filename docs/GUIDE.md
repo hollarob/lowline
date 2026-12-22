@@ -115,7 +115,7 @@ With brew the command is `lowline`, else `/Applications/Lowline.app/Contents/Mac
 
 ## If something is wrong
 
-**macOS does not open Lowline.** Choose *Open Anyway* in System Settings, Privacy & Security. That is needed once.
+**macOS does not open Lowline.** Version 0.1.0 was not notarised by Apple. Install a newer one.
 
 **Silent, and the icon has an exclamation mark.** Most likely Lowline has no access to audio inputs. Allow it in System Settings,
 Privacy & Security, Microphone, then open Lowline again.
@@ -142,7 +142,8 @@ so macOS compresses it, and it is gone when Lowline starts again.
     brew uninstall --cask lowline          # keeps your settings
     brew uninstall --cask --zap lowline    # removes them too
 
-Releases are always signed with the same certificate, so macOS should keep the permission through an update.
+Releases are signed by the same developer, so macOS should keep the permission through an update. Only after 0.1.0 it asks
+once more, because that version was signed differently.
 An app that you built yourself has another signature: macOS asks again if you change between both.
 
 Without brew: switch off *Open at Login*, quit Lowline, and delete `/Applications/Lowline.app` and

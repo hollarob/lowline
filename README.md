@@ -38,9 +38,8 @@ use is a room correction between the loopback of an audio interface and its spea
 or download `Lowline-….zip` from the [latest release](https://github.com/hollarob/lowline/releases/latest) and
 move `Lowline.app` to `/Applications`.
 
-**The first start.** Lowline is not notarised by Apple, so macOS blocks it once. Open it, close the message,
-then choose *Open Anyway* in System Settings, Privacy & Security.
-Everything is built from this repository by GitHub Actions, and you can check that before you open it:
+**The first start.** Lowline is signed and notarised by Apple. macOS asks once whether to open it, because it comes from
+the internet. Everything is built from this repository by GitHub Actions, and you can check that:
 
     gh attestation verify Lowline-*.zip --repo hollarob/lowline
 

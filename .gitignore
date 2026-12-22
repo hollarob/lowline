@@ -3,3 +3,5 @@
 .DS_Store
 *.p12
 *.pem
+*.p8
+*.cer

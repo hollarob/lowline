@@ -25,17 +25,24 @@ macOS ties the microphone permission to the signature. `scripts/bundle.sh` uses 
 the keychain if there is one, and then the permission survives a new build. Without one it signs ad hoc, and after each build
 you have to remove Lowline from System Settings, Privacy & Security, Microphone, and allow it again.
 
-Releases are signed with a certificate made for Lowline alone. It is self-signed, so it proves nothing about who made
-it, but it keeps the permission through updates. It is in the secrets `SIGNING_P12` (base64) and `SIGNING_PASSWORD` of the
-repository. **Do not make a new one:** every user would have to allow Lowline again.
+Releases are signed with a Developer ID certificate and notarised by Apple. `release.yml` needs these in the repository:
 
-There is no hardened runtime, because it would keep plugins of other developers from loading. So Lowline
-cannot be notarised as it is.
+| | |
+|---|---|
+| `SIGNING_P12` (base64), `SIGNING_PASSWORD` | the certificate "Developer ID Application" with its key and Apple's intermediate certificate |
+| `NOTARY_KEY` (base64), `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` | a team key for the App Store Connect API |
+| `APPLE_TEAM_ID` (a variable, not a secret) | the team that has to have signed the app |
+
+When the certificate ends, releases that are out go on working, and a new one of the same team takes its place. The permission
+stays, because macOS looks at the team. Version 0.1.0 was signed with a certificate of its own.
+
+Every build has the hardened runtime. The exceptions in `assets/Lowline.entitlements` let plugins of other developers load. SoundID
+Reference was tested with them: its filter is the same, and its window opens.
 
 ## Release
 
 1. Set the version in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, and commit both.
-2. Tag it with the notes for the release as the message, and push: `git tag -a v0.1.0 && git push origin main v0.1.0`.
+2. Tag it with the notes for the release as the message, and push: `git tag -a v0.1.1 && git push origin main v0.1.1`.
    The workflow `release.yml` runs all checks, builds and signs the app and publishes it.
 3. Put the version and the `sha256` from the release into `Casks/lowline.rb` in
    [hollarob/homebrew-tap](https://github.com/hollarob/homebrew-tap).
