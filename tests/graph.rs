@@ -294,6 +294,30 @@ fn a_failing_plugin_is_silent_and_counted() {
     assert_eq!(stats.plugin_errors.load(Relaxed), 100);
 }
 
+/// Infinity would be a constant full level at the device. What a bypassed plugin does is not heard.
+#[test]
+fn a_plugin_without_finite_output_is_silent_and_counted() {
+    for wrong in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut spec = lane(&[0], &[tap(0, 0, 1.0)]);
+        spec.plugins = vec![plugin(1, 1)];
+        let mut devices = [Device::new("main", 48_000.0, 0.0, 16, 1, 1)];
+        let (stage, bypass, _) = gain(wrong);
+        let stats = install(0, &spec, vec![stage], &mut devices);
+        let source = |_: usize, _: u64| 0.5;
+        for _ in 0..100 {
+            devices[0].block(&source);
+            assert!(devices[0].output.ch(0).iter().all(|x| *x == 0.0), "{wrong}");
+        }
+        assert_eq!(stats.plugin_errors.load(Relaxed), 100, "{wrong}");
+        bypass.store(true, Relaxed);
+        (0..50).for_each(|_| devices[0].block(&source));
+        let counted = stats.plugin_errors.load(Relaxed);
+        (0..50).for_each(|_| devices[0].block(&source));
+        assert_eq!(stats.plugin_errors.load(Relaxed), counted, "{wrong}, bypassed");
+        assert!(devices[0].output.ch(0).iter().all(|x| *x == 0.5));
+    }
+}
+
 #[test]
 fn not_a_number_never_reaches_a_device() {
     let mut devices = [Device::new("main", 48_000.0, 0.0, 16, 1, 1)];

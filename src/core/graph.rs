@@ -134,7 +134,8 @@ impl Lane {
             // when it is switched on again, for example the echoes of a delay.
             let works = slot.processor.process(&self.current, &mut self.next, frames);
             if !slot.active.is_closed() {
-                if !works {
+                // At the device infinity would become a constant full level.
+                if !works || !is_finite(&self.next, slot.channels_out, frames) {
                     self.stats.plugin_errors.fetch_add(1, Relaxed);
                     self.next.clear(frames);
                 }
@@ -189,6 +190,11 @@ fn copy(to: &mut [f32], from: &[f32], frames: usize) {
         Some(from) => to.copy_from_slice(from),
         None => to.iter_mut().for_each(|x| *x = 0.0),
     }
+}
+
+fn is_finite(audio: &Planar, channels: usize, frames: usize) -> bool {
+    // Without a branch per sample, so that it runs on several at once.
+    (0..channels).all(|c| audio.ch(c).iter().take(frames).fold(true, |ok, x| ok & x.is_finite()))
 }
 
 /// Mixes the unprocessed signal into `wet` while a bypass is switched.
