@@ -360,7 +360,7 @@ fn script() -> Vec<Step> {
         let real = std::env::var_os("HOME").unwrap();
         // SAFETY: nothing else reads or writes the environment now; a plugin that does so is loaded.
         unsafe { std::env::set_var("HOME", home()) };
-        let file = home().join("Library/LaunchAgents/local.lowline.plist");
+        let file = home().join("Library/LaunchAgents/io.github.hollarob.lowline.plist");
         click("Open at Login");
         STEPS.with(|s| {
             let rest: Vec<Step> = std::mem::take(&mut *s.borrow_mut()).collect();

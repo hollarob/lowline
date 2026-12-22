@@ -1,0 +1,67 @@
+# A tag such as v0.1.0 makes a release. The message of the tag becomes its notes.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: check
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          version=$(sed -n 's/^ *RUST_VERSION: "\(.*\)"/\1/p' .github/workflows/ci.yml)
+          rustup toolchain install "$version" --profile minimal
+          rustup default "$version"
+      - name: The tag fits the version
+        run: test "$TAG" = "v$(cargo pkgid | sed 's/.*[#@]//')"
+      - name: Unlock the certificate
+        env:
+          SIGNING_P12: ${{ secrets.SIGNING_P12 }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          pass=$(openssl rand -hex 16)
+          security create-keychain -p "$pass" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          printf %s "$SIGNING_P12" | base64 -d >"$RUNNER_TEMP/release.p12"
+          security import "$RUNNER_TEMP/release.p12" -k "$keychain" -P "$SIGNING_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/release.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+          identity=$(security find-identity -p codesigning "$keychain" | awk '/"Lowline"/{print $2; exit}')
+          test -n "$identity"
+          echo "LOWLINE_IDENTITY=$identity" >>"$GITHUB_ENV"
+      - run: scripts/bundle.sh
+      - name: Pack
+        run: |
+          codesign -d -r- target/bundle/Lowline.app 2>&1 | grep -i "certificate leaf = H\"$LOWLINE_IDENTITY\""
+          ditto -c -k --keepParent target/bundle/Lowline.app "Lowline-${TAG#v}.zip"
+          shasum -a 256 "Lowline-${TAG#v}.zip" | tee "Lowline-${TAG#v}.zip.sha256"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: Lowline-*.zip
+      - name: Publish
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.url | xargs gh api --jq .message >notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Lowline ${TAG#v}" --notes-file notes.md Lowline-*

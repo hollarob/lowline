@@ -3,7 +3,7 @@
 use crate::core::store;
 use std::path::{Path, PathBuf};
 
-pub const LABEL: &str = "local.lowline";
+pub const LABEL: &str = "io.github.hollarob.lowline";
 
 pub struct LoginItem {
     file: PathBuf,

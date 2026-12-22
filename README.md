@@ -1,93 +1,97 @@
+<div align="center">
+
+<img src="assets/icon.svg" width="160" alt="Lowline: bars of sound that end in a low line">
+
 # Lowline
 
-A small macOS menu bar program that keeps Audio Unit plugins running between audio devices, with as
-little delay as the hardware allows. For example, a room correction between the loopback inputs of
-an audio interface and its speaker outputs, for the sound of the whole Mac.
+**Audio plugins for the sound of your whole Mac, with as little delay as the hardware allows.**
 
-- Any number of lanes, each with n inputs, a chain of plugins and m outputs.
-- On one device nothing is added to the delay of the device itself. An empty chain is bit-exact.
-- Devices with different clocks and sample rates can be mixed; that path is resampled.
-- Devices may come and go. Lowline waits and goes on silently, without notifications or dialogs.
-  The state is in the menu.
+[![CI](https://github.com/hollarob/lowline/actions/workflows/ci.yml/badge.svg)](https://github.com/hollarob/lowline/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/hollarob/lowline)](https://github.com/hollarob/lowline/releases/latest)
+![macOS 14.2+, Apple Silicon](https://img.shields.io/badge/macOS_14.2+-Apple_Silicon-black)
 
-It needs an Apple Silicon Mac with macOS 14.2 or later.
+<img src="docs/pictures/menu.png" width="328" alt="The menu: the lane Speakers with 4.4 ms, its plugin, the audio interface, no dropouts">
+
+</div>
+
+Lowline lives in the menu bar and keeps Audio Unit plugins running between audio devices. The classic
+use is a room correction between the loopback of an audio interface and its speaker outputs:
+
+    Mac ──▶ interface, loopback ──▶ Lowline: your plugins ──▶ interface, speakers
+
+- **Fast.** On one device Lowline adds nothing to the delay of the device itself: 4.3 ms from input to
+  output at 16 frames, as reported by the driver of a Scarlett 18i8.
+- **Silent.** Devices may come and go. Lowline waits and goes on by itself, without notifications or
+  dialogs. The state is in the menu.
+- **Small.** One lane with a room correction takes about 1 % of one core and 10 to 25 MB of memory (M3 Pro,
+  16 frames, plugin window not opened). It writes nothing to the disk while it plays.
+- **Exact.** An empty chain is bit-exact. Devices with different clocks and sample rates can be mixed;
+  that path is resampled.
+- **As many lanes as you like,** each with n inputs, a chain of plugins and m outputs.
+- **Made for SoundID Reference.** Lowline measures its filter and plays that itself, so the plugin is only
+  loaded while its window is open. The difference is below -130 dB. Other plugins run as they are.
 
 ## Install
 
-**From source** (needs [Rust](https://rustup.rs) and the Xcode command line tools):
+    brew install --cask hollarob/tap/lowline
 
-    scripts/bundle.sh
+or download `Lowline-….zip` from the [latest release](https://github.com/hollarob/lowline/releases/latest) and
+move `Lowline.app` to `/Applications`.
 
-It prints where `Lowline.app` is. Move it to `/Applications` and open it.
+**The first start.** Lowline is not notarised by Apple, so macOS blocks it once. Open it, close the message,
+then choose *Open Anyway* in System Settings, Privacy & Security.
+Everything is built from this repository by GitHub Actions, and you can check that before you open it:
 
-**From a CI build:** open the latest successful run under Actions, download the artifact `Lowline`
-and unpack it. The app is not notarised, so macOS blocks it at first: allow it in System Settings,
-Privacy & Security.
+    gh attestation verify Lowline-*.zip --repo hollarob/lowline
 
-> **CI builds are signed ad hoc and lose the microphone permission with every update.** macOS ties the
-> permission to the signature, and an ad-hoc signature is different for each build. If the lanes stay
-> silent after an update, remove Lowline from System Settings, Privacy & Security, Microphone, and
-> allow it again. A build from source with an Apple Development certificate in the keychain keeps
-> the permission; `scripts/bundle.sh` uses one if there is one, and says so.
+**The microphone question.** macOS asks once, as soon as a lane is on. The permission covers every audio
+input, also the loopback of an interface. Nothing is recorded, and Lowline does not use the network.
 
-macOS asks for the microphone permission once, as soon as a lane is switched on. It covers every
-audio input, also the loopback of an interface.
+## Set up
 
-## Configure
+Choose *Edit Configuration…* in the menu. The file is read again whenever it is saved:
 
-Choose "Edit Configuration…" in the menu. The file is
-`~/Library/Application Support/Lowline/config.toml`, and it is read again whenever it is saved. If it
-has an error, the running setup goes on and the menu shows the line.
+```toml
+[device.interface]
+name = "My Interface"        # `lowline devices` prints the names
+buffer = 32                  # frames; fewer = less delay, more = safer
 
-    [device.interface]
-    name = "My Interface"        # or uid = "..."
-    buffer = 32                  # frames; fewer = less delay, more = safer
+[[lane]]
+name = "Speakers"
+inputs = ["interface:11", "interface:12"]
+outputs = ["interface:3", "interface:4"]
+[[lane.plugin]]
+id = "aufx/abcd/Manu"        # `lowline plugins` prints the ids
+```
 
-    [[lane]]
-    name = "Speakers"
-    inputs = ["interface:11", "interface:12"]
-    outputs = ["interface:3", "interface:4"]
-    [[lane.plugin]]
-    id = "aufx/abcd/Manu"
-
-[docs/example-config.toml](docs/example-config.toml) is a complete example, and
-[docs/DESIGN.md](docs/DESIGN.md) lists all settings. These commands help
-(`/Applications/Lowline.app/Contents/MacOS/lowline`):
-
-    lowline devices                            devices, channels, delay by buffer size
-    lowline plugins                            installed effects with their ids
-    lowline check [config]                     what would run now
-    lowline import-state <file> <lane> <slot>  use a saved plugin state (.aupreset)
-    lowline run --headless [--seconds n]       run without the menu bar icon
-
-Plugin windows open from the menu. Their settings are saved when the window closes, every minute while
-it is open, and on quitting. They belong to the name of the lane: after renaming a lane, rename its
-files in the folder `plugins` as well.
+Then open the plugin from the menu and adjust it. **[The guide](docs/GUIDE.md)** explains every setting, how to
+get the sound of the Mac into Lowline, and what to do if something is silent or drops out.
 
 ## Limits
 
-- Effects only (`aufx`, `aumf`): no instruments, no MIDI, no VST3.
+- Effects only (Audio Units `aufx` and `aumf`): no instruments, no MIDI, no VST3.
 - The wiring is changed in the file, not in the menu.
-- Plugins run inside Lowline. If one crashes, Lowline ends; "Open at Login" also starts it again
-  after a crash, from the next login on. After three crashes within two minutes the lanes stay off.
-- If a plugin is missing or fails, its lane is silent rather than unprocessed, because the
-  unprocessed signal can be much louder.
-- Plugins in the newer AUv3 format are supported in the code but have not been tested.
+- Plugins run inside Lowline. If one crashes, Lowline ends. *Open at Login* also starts it again after a crash.
+- If a plugin is missing or fails, its lane is silent rather than unprocessed, because the unprocessed signal
+  can be much louder.
+- Version 0.1 was tested on one Mac with one interface. Not tested yet: plugins in the newer AUv3 format,
+  macOS 14 and 15, sleep and wake, and two interfaces with clocks of their own.
 
-## Development
+## Build it yourself
 
-    cargo test                                             # simulated devices, Apple's effects, no hardware needed
-    cargo test --release --test plugin -- --ignored        # needs SoundID Reference and a saved state
-    LOWLINE_LOOP="My Interface,1,11" cargo test --release --test device -- --ignored
-    LOWLINE_DEVICE="My Interface" cargo test --release --test tray -- --ignored
+Needs [Rust](https://rustup.rs) and the Xcode command line tools.
 
-The last two use real hardware. For `device`, the interface must loop its outputs 1 and 2 back to two inputs, here 11
-and 12; it plays quiet test sounds and changes the sample rate for a moment. `tray` runs the real program and clicks
-through its menu. The heads of the files in `tests` tell more.
+    scripts/bundle.sh        # builds Lowline.app and prints where it is
+    cargo test               # simulated devices and Apple's effects, no hardware needed
+
+[docs/DESIGN.md](docs/DESIGN.md) tells how it works and what was measured,
+[docs/DEVELOPING.md](docs/DEVELOPING.md) how to test with real hardware and how to make a release.
 
 ## Licence
 
 Lowline is source-available, not open source. It is under the
 [MITNC-1.0 licence](https://github.com/the-shop/mitnc), see [LICENSE](LICENSE): free to use, change and
-share, except for the parties it excludes. The software it contains keeps its own licences, which
-are in the app under `Contents/Resources/THIRD-PARTY.txt`.
+share, except for the parties it excludes. The software it contains keeps its own licences, which are in the app
+under `Contents/Resources/THIRD-PARTY.txt`.
+
+Lowline is not connected with the makers of the products named here. Their names belong to them.

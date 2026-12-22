@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="Lowline">
+  <!-- Bars of sound that end in a low line, the character "_". -->
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2A3354"/>
+      <stop offset="1" stop-color="#0A0D18"/>
+    </linearGradient>
+    <linearGradient id="sound" gradientUnits="userSpaceOnUse" x1="232" y1="0" x2="792" y2="0">
+      <stop offset="0" stop-color="#FF5F6D"/>
+      <stop offset="0.36" stop-color="#FFB24D"/>
+      <stop offset="0.68" stop-color="#4FE3C1"/>
+    </linearGradient>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(704 700) scale(230 120)">
+      <stop offset="0" stop-color="#4FE3C1" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#4FE3C1" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#back)"/>
+  <rect x="474" y="580" width="450" height="240" fill="url(#glow)"/>
+  <g fill="url(#sound)">
+    <rect x="232" y="486" width="60" height="236" rx="30"/>
+    <rect x="328" y="302" width="60" height="420" rx="30"/>
+    <rect x="424" y="418" width="60" height="304" rx="30"/>
+    <rect x="520" y="572" width="60" height="150" rx="30"/>
+    <rect x="616" y="662" width="176" height="60" rx="30"/>
+  </g>
+</svg>

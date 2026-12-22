@@ -1,3 +1,5 @@
 /target
 /presets-local
 .DS_Store
+*.p12
+*.pem

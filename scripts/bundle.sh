@@ -1,9 +1,10 @@
 #!/bin/bash
 # Builds Lowline.app and prints where it is.
 #
-# It is signed with an Apple Development certificate if the keychain has one, else ad hoc. macOS
-# remembers the microphone permission by the signature: with a certificate it survives an update,
-# with an ad-hoc signature it does not.
+# It is signed with the certificate whose SHA-1 is in LOWLINE_IDENTITY (releases), else with an Apple
+# Development certificate if the keychain has one, else ad hoc. macOS remembers the microphone
+# permission by the signature: with a certificate it survives an update, with an ad-hoc signature it
+# does not.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if command -v build-volume >/dev/null; then build-volume check || true; fi
@@ -12,12 +13,14 @@ export MACOSX_DEPLOYMENT_TARGET=14.2
 target="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo build --release --locked
 version=$(cargo pkgid | sed 's/.*[#@]//')
+id=io.github.hollarob.lowline
 
 app="$target/bundle/Lowline.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$target/release/lowline" "$app/Contents/MacOS/lowline"
 cp LICENSE "$app/Contents/Resources/LICENSE"
+cp assets/Lowline.icns "$app/Contents/Resources/Lowline.icns"
 cargo metadata --format-version 1 --locked --filter-platform aarch64-apple-darwin |
     python3 scripts/third-party.py >"$app/Contents/Resources/THIRD-PARTY.txt"
 
@@ -30,8 +33,10 @@ cat >"$app/Contents/Info.plist" <<PLIST
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>lowline</string>
+    <key>CFBundleIconFile</key>
+    <string>Lowline</string>
     <key>CFBundleIdentifier</key>
-    <string>local.lowline</string>
+    <string>$id</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -55,13 +60,13 @@ cat >"$app/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint -s "$app/Contents/Info.plist"
 
-identity=$(security find-identity -v -p codesigning | awk '/"Apple Development: /{print $2; exit}')
+identity=${LOWLINE_IDENTITY:-$(security find-identity -v -p codesigning | awk '/"Apple Development: /{print $2; exit}')}
 # No hardened runtime: it would keep plugins of other developers from loading.
-codesign --force --sign "${identity:--}" --identifier local.lowline --timestamp=none "$app" 2>/dev/null ||
+codesign --force --sign "${identity:--}" --identifier "$id" --timestamp=none "$app" 2>/dev/null ||
     { echo "signing failed" >&2; exit 1; }
 codesign --verify --strict "$app"
 if [ -n "$identity" ]; then
-    echo "signed with an Apple Development certificate"
+    echo "signed with a certificate"
 else
     echo "signed ad hoc: the microphone permission is lost with every update"
 fi
