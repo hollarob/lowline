@@ -40,7 +40,8 @@ struct Plugin {
     ticket: u64,
     loading: Loading,
     bypass: Arc<AtomicBool>,
-    /// The settings on disk, while the user may be changing them in the window.
+    /// The settings on disk, while the user may be changing them in the window, and after that until
+    /// they are written.
     saved: Option<Vec<u8>>,
 }
 
@@ -468,7 +469,9 @@ impl Engine {
         self.asleep = true;
         self.stop_all();
         let keys: Vec<SlotKey> = self.plugins.keys().cloned().collect();
-        keys.iter().for_each(|key| self.save(key));
+        for key in &keys {
+            self.save(key);
+        }
         self.plugins.clear();
         self.listeners.clear();
         self.system_listener = None;
@@ -614,7 +617,9 @@ impl Engine {
         if editor.is_some() {
             return;
         }
-        plugin.saved = instance.state().ok();
+        // What could not be written last time is still to be written. A plugin that does not give its
+        // state now is saved in any case.
+        plugin.saved.get_or_insert_with(|| instance.state().unwrap_or_default());
         let (title, closed) = (format!("{}: {}", key.0, instance.name()), key.clone());
         *editor = Editor::show(&view, &title, move || {
             let key = closed.clone();
@@ -630,31 +635,43 @@ impl Engine {
     }
 
     fn editor_closed(&mut self, key: &SlotKey) {
-        self.save(key);
+        let written = self.save(key);
         if let Some(Plugin { loading: Loading::Ready { editor, .. }, saved, .. }) = self.plugins.get_mut(key)
         {
             *editor = None;
-            *saved = None;
+            if written {
+                *saved = None;
+            }
         }
     }
 
-    /// Runs every minute as long as a plugin window is open.
+    /// Runs every minute as long as a plugin window is open or settings could not be written.
     pub fn save_open(&mut self) {
         let is_open = |p: &Plugin| matches!(&p.loading, Loading::Ready { editor: Some(_), .. });
-        let open: Vec<SlotKey> =
-            self.plugins.iter().filter(|(_, p)| is_open(p)).map(|(key, _)| key.clone()).collect();
-        open.iter().for_each(|key| self.save(key));
-        self.saving = !open.is_empty();
+        let keys: Vec<SlotKey> = self.plugins.keys().cloned().collect();
+        for key in &keys {
+            let written = self.save(key);
+            if let Some(plugin) = self.plugins.get_mut(key)
+                && written
+                && !is_open(plugin)
+            {
+                plugin.saved = None;
+            }
+        }
+        self.saving = self.plugins.values().any(|p| p.saved.is_some());
         if self.saving {
             events::on_main_after(SAVE_EVERY, || app::with(App::save_open));
         }
     }
 
     /// Writes the settings of a plugin whose window is or was open, if they have changed. Without a
-    /// window nobody changes them, so an untouched plugin never overwrites its file.
-    fn save(&mut self, key: &SlotKey) {
-        let Some(plugin) = self.plugins.get_mut(key) else { return };
-        let Loading::Ready { editor: Some(_), instance } = &plugin.loading else { return };
+    /// window nobody changes them, so an untouched plugin never overwrites its file. Returns false if
+    /// they could not be written.
+    fn save(&mut self, key: &SlotKey) -> bool {
+        let Some(plugin) = self.plugins.get_mut(key) else { return true };
+        let (Loading::Ready { instance, .. }, Some(_)) = (&plugin.loading, &plugin.saved) else {
+            return true;
+        };
         let path = self.home.plugin_state(&key.0, key.1);
         let result = instance.state().and_then(|state| {
             if plugin.saved.as_ref() != Some(&state) {
@@ -663,6 +680,7 @@ impl Engine {
             }
             Ok(())
         });
+        let written = result.is_ok();
         match result {
             Ok(()) => self.problems.remove("plugin"),
             Err(e) => {
@@ -671,6 +689,7 @@ impl Engine {
                 self.problems.insert("plugin", Problem::new(title, text, e))
             }
         };
+        written
     }
 
     // ---- What the menu shows -------------------------------------------------------------------
