@@ -32,15 +32,15 @@ pub fn build(
     let margin = spec.margin_ms / 1000.0;
     let mut built = Built { lane: Vec::new(), captures: Vec::new() };
 
-    let mut sources = vec![Source::Local(usize::MAX); spec.channels];
+    let mut sources = vec![None; spec.channels];
     for tap in &spec.local_inputs {
-        sources[tap.lane] = Source::Local(tap.device);
+        sources[tap.lane] = Some(Source::Local(tap.device));
     }
     let mut readers = Vec::new();
     for remote in &spec.remote_inputs {
         let (writer, reader) = link(remote.channels.len(), side(&remote.uid)?, clock, margin, stats.clone())?;
         for (channel, tap) in remote.channels.iter().enumerate() {
-            sources[tap.lane] = Source::Remote { reader: readers.len(), channel };
+            sources[tap.lane] = Some(Source::Remote { reader: readers.len(), channel });
         }
         readers.push(reader);
         let channels = remote.channels.iter().map(|t| t.device).collect();
@@ -48,6 +48,9 @@ pub fn build(
             .captures
             .push((remote.uid.clone(), Node::new(id + 1, Kind::Capture(Capture { channels, writer }))));
     }
+
+    let sources: Option<Vec<Source>> = sources.into_iter().collect();
+    let sources = sources.ok_or("a channel of the lane has no input")?;
 
     let mut sends = Vec::new();
     for remote in &spec.remote_outputs {
