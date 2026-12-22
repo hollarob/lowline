@@ -115,6 +115,8 @@ pub struct Reader {
     half: f64,
     /// Frames taken from the ring.
     popped: u64,
+    /// The first writer frame after the last gap. What is older must not be played with what follows.
+    gap: u64,
     /// The writer frame that the next output frame follows.
     position: f64,
     running: bool,
@@ -202,6 +204,7 @@ pub fn link(
             resampler,
             half: length as f64 / 2.0,
             popped: 0,
+            gap: 0,
             position: 0.0,
             running: false,
             closing: false,
@@ -279,7 +282,15 @@ impl Reader {
     /// Produces one block in [`Reader::output`]; silence as long as there is no signal.
     pub fn read(&mut self, tick: Tick, frames: usize) {
         while let Ok(stamp) = self.stamps.pop() {
-            self.latest = Some(stamp);
+            if let Some(last) = self.latest.replace(stamp) {
+                let passed = (stamp.tick.time - last.tick.time) * last.tick.rate;
+                let missing = passed - (stamp.position as f64 - last.position as f64);
+                // The writer has paused, or blocks were dropped because the ring was full. The clock
+                // filter hides what is shorter than 0.75 blocks.
+                if missing > 0.5 * self.writer.frames as f64 {
+                    self.gap = last.position;
+                }
+            }
         }
         let written = self.latest.and_then(|stamp| {
             let age = tick.time - stamp.tick.time;
@@ -299,15 +310,13 @@ impl Reader {
     /// Discards what is too old and begins at the target delay.
     fn start(&mut self, written: f64) -> bool {
         let begin = (written - self.target() + self.half).ceil();
-        let skip = begin - self.popped as f64;
-        if skip < 0.0 || self.tail_left > 0 {
+        // What is older than a gap goes even if it is too early to begin: a full ring takes nothing new.
+        if !self.discard(self.gap) || begin < self.popped as f64 || self.tail_left > 0 {
             return false; // The ring does not hold enough yet, or the last signal still decays.
         }
-        let Ok(chunk) = self.data.read_chunk(skip as usize * self.channels) else {
+        if !self.discard(begin as u64) {
             return false;
-        };
-        chunk.commit_all();
-        self.popped = begin as u64;
+        }
         self.position = begin - self.half;
         self.resampler.reset();
         // What was learned about the clocks before an interruption still holds.
@@ -318,6 +327,17 @@ impl Reader {
         self.running = true;
         self.reading.store(!self.closing, Release);
         self.resampler.set_resample_ratio(self.ratio(), false).is_ok()
+    }
+
+    /// Drops what the ring holds before the writer frame `end`. Returns false if it does not reach that far.
+    fn discard(&mut self, end: u64) -> bool {
+        let frames = end.saturating_sub(self.popped);
+        let Ok(chunk) = self.data.read_chunk(frames as usize * self.channels) else {
+            return false;
+        };
+        chunk.commit_all();
+        self.popped += frames;
+        true
     }
 
     fn ratio(&self) -> f64 {

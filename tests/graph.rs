@@ -587,6 +587,18 @@ fn a_source_that_stops_is_silent_and_comes_back_in_time() {
     }
 }
 
+/// Small blocks of the source and large ones of the reading device: the part of the last block that
+/// the reader could not use must not be played when the source returns.
+#[test]
+fn a_returning_source_plays_nothing_old_with_large_blocks() {
+    for phase in 0..20 {
+        let run = source_stops(32, 512, f64::from(phase) * 0.0013);
+        let old: Vec<_> = run.heard.iter().filter(|(t, x)| *t >= run.back && x[0] > 0.001).collect();
+        let peak = old.iter().fold(0.0f32, |a, (_, x)| a.max(x[0]));
+        assert!(old.is_empty(), "phase {phase}: {} samples from before the stop, up to {peak}", old.len());
+    }
+}
+
 /// The guard itself works: a callback that allocates ends the process.
 #[test]
 fn the_allocation_guard_is_active() {

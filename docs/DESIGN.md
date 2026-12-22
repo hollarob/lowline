@@ -46,6 +46,9 @@ Target: macOS 14.2 or later, Apple Silicon, Rust stable. Not for the App Store.
   moment, and controls the true delay.
 - Target delay = one block of the writer + one block of the reader + half the filter + a margin for late callbacks
   (`margin_ms` of the lane, default 1 ms). After an underrun the margin grows by half, up to 8 ms.
+- When a device stops, or the ring was full, frames are missing between two blocks. The reader sees it in the times that
+  the writer sends along, and after an interruption plays nothing from before the gap. If the writer was only late,
+  nothing is missing, and the frames that wait in the ring are played.
 - Resampler: rubato, asynchronous sinc (Blackman-Harris, 48 to 96 taps, delay 0.3 to 0.7 ms). It does not allocate
   while running, ramps its ratio and adds no more delay than half its filter. The filter is centred on the lower
   Nyquist frequency: up to 20 kHz everything passes and nothing folds back (19 kHz at 44.1 kHz, to keep it short).
