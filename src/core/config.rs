@@ -5,7 +5,7 @@ use std::ops::Range;
 use toml_edit::{Document, DocumentMut, Item, TableLike, value};
 
 pub const MAX_LANES: usize = 32;
-const MAX_CHANNELS: usize = 64;
+pub const MAX_CHANNELS: usize = 64;
 const DEFAULT_MARGIN_MS: f64 = 1.0;
 
 /// An error with the line it was found in.

@@ -14,6 +14,8 @@ rtrb = "0.4.1"
 rubato = { version = "5.1.1", default-features = false }
 audioadapter-buffers = "5.2.0"
 toml_edit = "0.25.22"
+# For long filters. Does not allocate while it runs.
+realfft = "3.5.1"
 # Allocation guard; compiled to nothing in release builds.
 assert_no_alloc = "1.1.2"
 
@@ -72,4 +74,8 @@ harness = false
 
 [[test]]
 name = "tray"
+harness = false
+
+[[test]]
+name = "filter"
 harness = false

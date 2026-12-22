@@ -1,10 +1,13 @@
 pub mod build;
 pub mod config;
+pub mod filter;
 pub mod graph;
 pub mod link;
+pub mod measure;
 pub mod menu;
 pub mod plan;
 pub mod stats;
 pub mod store;
+pub mod swap;
 pub mod util;
 pub mod watch;
