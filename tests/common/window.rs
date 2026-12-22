@@ -90,7 +90,10 @@ pub fn window(plugin: &Instance, resize: bool) -> bool {
         run_loop(0.1);
         autoreleasepool(|_| weak_window.load().is_none())
     });
-    assert!(gone, "the window is never freed");
+    assert!(
+        gone,
+        "the window is never freed (or the display sleeps: then macOS does not finish the fade-out)"
+    );
     assert_eq!(closed.load(Relaxed), 1);
     own
 }
