@@ -102,7 +102,12 @@ impl CrashLog {
         let too_often = starts.len() >= CRASH_LIMIT;
         starts.push(now);
         let text: String = starts.iter().map(|s| format!("{s}\n")).collect();
-        write(&self.path, text.as_bytes(), false)?;
+        // Not `write`: that waits for the disk, and the sound would wait with it, for seconds if the disk
+        // is busy. What a crash of this program leaves behind is safe without it.
+        if let Some(folder) = self.path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(&self.path, text)?;
         Ok(too_often)
     }
 

@@ -1,14 +1,20 @@
-//! Real callbacks on the virtual device "BlackHole 2ch", and on no other device:
-//! `cargo test --test device -- --ignored`
+//! The real program on a real device that returns two of its outputs to two of its inputs:
 //!
-//! The first part only plays. The second part also records and needs the microphone permission; it
-//! never asks for it.
+//!     LOWLINE_LOOP="Scarlett 18i8 USB,1,11" cargo test --release --test device -- --ignored
+//!
+//! That is the name of the device, the first of the two outputs and the first of the two inputs. The
+//! signals are quiet. Nothing else may play or record meanwhile. The program needs the microphone
+//! permission; this test never asks for it.
+//!
+//! LOWLINE_PROGRAM is the program to test, LOWLINE_ONLY one of the parts (callback, exact, off,
+//! starts), LOWLINE_TIMES how often `off` and `starts` repeat (default 20), LOWLINE_BUFFER the only
+//! buffer size.
 
 #![cfg(target_os = "macos")]
 
 mod common;
 
-use common::sine;
+use common::{Random, sine};
 use lowline::core::build::{Stage, build};
 use lowline::core::config::PluginId;
 use lowline::core::graph::Processor;
@@ -20,187 +26,347 @@ use lowline::mac::hal;
 use lowline::mac::permission::{self, Permission};
 use lowline::mac::stream::Stream;
 use rtrb::{Consumer, Producer, RingBuffer};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// A quiet sine, whatever the input is.
-struct Tone {
-    rate: f64,
-    index: u64,
+/// A looped device: output `out` comes back on input `back`, and the next ones likewise.
+struct Loop {
+    device: DeviceInfo,
+    out: usize,
+    back: usize,
 }
 
-impl Processor for Tone {
+fn seconds(seconds: f64) {
+    std::thread::sleep(Duration::from_secs_f64(seconds));
+}
+
+/// What this process plays: a quiet sine or quiet noise.
+enum Signal {
+    Sine(u64),
+    Noise(Random),
+}
+
+struct Source(Signal, f64);
+
+impl Processor for Source {
     fn process(&mut self, _input: &Planar, output: &mut Planar, frames: usize) -> bool {
         for x in output.ch_mut(0).iter_mut().take(frames) {
-            *x = sine(997.0, self.rate, self.index) * 0.02;
-            self.index += 1;
+            *x = match &mut self.0 {
+                Signal::Sine(index) => {
+                    *index += 1;
+                    sine(997.0, self.1, *index) * 0.02
+                }
+                Signal::Noise(random) => (random.next() - 0.5) as f32 * 0.01,
+            };
         }
         true
     }
 }
 
-/// Passes the input to the test.
-struct Recorder(Producer<f32>);
+/// Passes both looped inputs to the test.
+struct Recorder(Producer<[f32; 2]>);
 
 impl Processor for Recorder {
     fn process(&mut self, input: &Planar, output: &mut Planar, frames: usize) -> bool {
-        input.ch(0).iter().take(frames).for_each(|x| {
-            let _ = self.0.push(*x); // The test looks at the first seconds only.
-        });
+        for (a, b) in input.ch(0).iter().zip(input.ch(1)).take(frames) {
+            let _ = self.0.push([*a, *b]); // The ring holds more than any test records.
+        }
         output.clear(frames);
         true
     }
 }
 
-fn lane(device: &DeviceSpec, input: Option<usize>, output: usize, plugins: usize) -> LaneSpec {
-    let id = PluginId::parse("aufx/test/Test").unwrap();
-    LaneSpec {
-        clock: device.uid.clone(),
-        channels: 1,
-        local_inputs: input.map(|device| InputTap { lane: 0, device }).into_iter().collect(),
-        remote_inputs: vec![],
-        plugins: vec![PluginSpec { id, channels_in: 1, channels_out: 1 }; plugins],
-        local_outputs: vec![OutputTap { lane: 0, device: output, gain: 1.0 }],
-        remote_outputs: vec![],
-        margin_ms: 1.0,
+fn spec(device: &DeviceInfo, inputs: Vec<usize>, outputs: Vec<usize>) -> DeviceSpec {
+    DeviceSpec {
+        object: device.object,
+        uid: device.uid.clone(),
+        inputs: device.inputs,
+        outputs: device.outputs,
+        rate: device.rate,
+        buffer: device.buffer,
+        used_inputs: inputs,
+        used_outputs: outputs,
     }
 }
 
-fn add(stream: &mut Stream, id: u64, device: &DeviceSpec, spec: &LaneSpec, stages: Vec<Stage>) {
+/// A lane with one processor from `inputs` to `outputs`.
+fn add(
+    stream: &mut Stream,
+    id: u64,
+    device: &DeviceSpec,
+    inputs: &[usize],
+    outputs: &[usize],
+    processor: impl Processor + 'static,
+) {
+    let channels = inputs.len().max(1);
+    let tap = |(lane, &device): (usize, &usize)| InputTap { lane, device };
+    let out = |(lane, &device): (usize, &usize)| OutputTap { lane, device, gain: 1.0 };
+    let plugin = PluginId::parse("aufx/test/Test").unwrap();
+    let lane = LaneSpec {
+        clock: device.uid.clone(),
+        channels,
+        local_inputs: inputs.iter().enumerate().map(tap).collect(),
+        remote_inputs: vec![],
+        plugins: vec![PluginSpec { id: plugin, channels_in: channels, channels_out: channels }],
+        local_outputs: outputs.iter().enumerate().map(out).collect(),
+        remote_outputs: vec![],
+        margin_ms: 1.0,
+    };
     let side = Side { rate: device.rate, frames: device.buffer as usize };
-    let built = build(id, spec, |_| Some(side), stages, &Arc::new(LaneStats::default())).unwrap();
+    let stages: Vec<Stage> = vec![(Box::new(processor), Arc::default())];
+    let built = build(id, &lane, |_| Some(side), stages, &Arc::new(LaneStats::default())).unwrap();
     built.lane.into_iter().for_each(|(_, node)| stream.handle.add(node).unwrap());
 }
 
-fn stage(processor: impl Processor + 'static) -> Vec<Stage> {
-    vec![(Box::new(processor), Arc::default())]
-}
-
-fn report(name: &str, stream: &Stream, seconds: f64, device: &DeviceSpec) {
+/// The callback alone, inside this process.
+fn callback(looped: &Loop) {
+    let device = spec(&looped.device, vec![], vec![looped.out]);
+    let mut stream = Stream::start(&device).unwrap();
+    let tone = Source(Signal::Sine(0), device.rate);
+    add(&mut stream, 0, &device, &[], &[looped.out], tone);
+    seconds(5.0);
     let stats = stream.stats();
     let blocks = stats.blocks.load(Relaxed);
     println!(
-        "{name}: {} frames at {} Hz, {blocks} blocks, load {:.2} % (highest {:.1} %), overloads {}, bad buffers {}",
+        "callback: {} frames, {blocks} blocks, load {:.2} % (highest {:.1} %), overloads {}, bad buffers {}",
         device.buffer,
-        device.rate,
         stats.load.average() * 100.0,
         stats.load.max() * 100.0,
         stats.overloads.load(Relaxed),
         stats.bad_layout.load(Relaxed),
     );
-    let expected = seconds * device.rate / f64::from(device.buffer);
+    let expected = 5.0 * device.rate / f64::from(device.buffer);
     assert!((blocks as f64 / expected - 1.0).abs() < 0.1, "{blocks} blocks instead of {expected:.0}");
     assert_eq!(stats.bad_layout.load(Relaxed), 0);
-}
-
-fn play_only(device: &DeviceSpec) {
-    let mut stream = Stream::start(device).unwrap();
-    let tone = Tone { rate: device.rate, index: 0 };
-    add(&mut stream, 0, device, &lane(device, None, 0, 1), stage(tone));
-    std::thread::sleep(Duration::from_secs(5));
-    report("play only", &stream, 5.0, device);
     stream.handle.close(0).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    seconds(0.1);
     assert!(stream.handle.take_returned().is_some(), "the lane does not come back");
     assert!(stream.stop().is_empty());
 }
 
-/// The whole program in a process of its own with a lane from input 1 to output 2, while this
-/// process plays a tone on output 1 and records input 2.
-fn round_trip(device: &DeviceSpec, change: impl Fn(&std::path::Path)) -> Vec<f32> {
-    let home = std::env::temp_dir().join(format!("lowline-device-{}", std::process::id()));
-    std::fs::create_dir_all(&home).unwrap();
-    let config = format!(
-        "[device.hole]\nuid = \"{}\"\nbuffer = {}\n[[lane]]\nname = \"Loop\"\n\
-         inputs = [\"hole:1\"]\noutputs = [\"hole:2\"]\n",
-        device.uid, device.buffer
+/// The program in a process and a folder of its own, with a lane from the first looped input to the
+/// second looped output. So this process hears on the second input what the program makes of the
+/// first one.
+struct Program {
+    child: Child,
+    lines: BufReader<ChildStdout>,
+    home: PathBuf,
+}
+
+impl Program {
+    fn start(looped: &Loop) -> Self {
+        let home = std::env::temp_dir().join(format!("lowline-device-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let config = format!(
+            "[device.loop]\nuid = \"{}\"\nbuffer = {}\n[[lane]]\nname = \"Loop\"\n\
+             inputs = [\"loop:{}\"]\noutputs = [\"loop:{}\"]\n",
+            looped.device.uid,
+            looped.device.buffer,
+            looped.back + 1,
+            looped.out + 2,
+        );
+        std::fs::write(home.join("config.toml"), config).unwrap();
+        let program = std::env::var_os("LOWLINE_PROGRAM");
+        let mut child = Command::new(program.unwrap_or(env!("CARGO_BIN_EXE_lowline").into()))
+            .args(["run", "--headless"])
+            .env("LOWLINE_HOME", &home)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap());
+        let mut program = Self { child, lines, home };
+        // Not a fixed time: how long a start takes depends on the disk and on the system.
+        program.wait_for("running");
+        program
+    }
+
+    fn wait_for(&mut self, state: &str) {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(self.lines.read_line(&mut line).unwrap() > 0, "the program ended");
+            if line.contains(state) {
+                return;
+            }
+        }
+    }
+
+    fn switch(&mut self, on: bool) {
+        let path = self.home.join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text.replace("enabled = false\n", "");
+        std::fs::write(path, if on { text } else { text + "enabled = false\n" }).unwrap();
+        self.wait_for(if on { "running" } else { "Off" });
+    }
+
+    fn end(mut self) {
+        // SAFETY: a signal to a child that has not been waited for.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let rest: Vec<String> = self.lines.by_ref().lines().map(Result::unwrap).collect();
+        assert!(self.child.wait().unwrap().success());
+        assert!(!self.home.join("running").exists(), "not ended properly");
+        assert!(
+            !rest.iter().any(|l| l.contains("unexpected buffers") && !l.ends_with("buffers 0")),
+            "{rest:?}"
+        );
+        std::fs::remove_dir_all(&self.home).unwrap();
+    }
+}
+
+/// Plays on the first looped output and records both looped inputs.
+struct Outside {
+    stream: Stream,
+    recorded: Consumer<[f32; 2]>,
+}
+
+impl Outside {
+    fn start(looped: &Loop, signal: Signal) -> Self {
+        let inputs = vec![looped.back, looped.back + 1];
+        let device = spec(&looped.device, inputs.clone(), vec![looped.out]);
+        let mut stream = Stream::start(&device).unwrap();
+        let (record, recorded) = RingBuffer::new(1 << 22);
+        add(&mut stream, 2, &device, &inputs, &[], Recorder(record));
+        add(&mut stream, 0, &device, &[], &[looped.out], Source(signal, device.rate));
+        Self { stream, recorded }
+    }
+
+    fn take(&mut self) -> Vec<[f32; 2]> {
+        let mut signal = vec![[0.0; 2]; self.recorded.slots()];
+        self.recorded.pop_entire_slice(&mut signal).unwrap();
+        signal
+    }
+}
+
+/// Every sample comes back unchanged, and after the time that Lowline shows in its menu.
+fn exact(looped: &Loop) {
+    let program = Program::start(looped);
+    let mut outside = Outside::start(looped, Signal::Noise(Random(7)));
+    seconds(3.0);
+    let signal = outside.take();
+    outside.stream.stop();
+    program.end();
+    let rate = looped.device.rate as usize;
+    // From the second second on, far away from the fades.
+    let sent: Vec<f32> = signal[rate..].iter().map(|x| x[0]).collect();
+    let heard: Vec<f32> = signal[rate..].iter().map(|x| x[1]).collect();
+    assert!(sent.iter().any(|x| *x != 0.0), "the device does not return its output: wrong LOWLINE_LOOP?");
+    assert!(heard.iter().any(|x| *x != 0.0), "the program is silent");
+    let delay = (0..rate / 4).find(|d| heard[*d..*d + 4096] == sent[..4096]);
+    let delay = delay.expect("the signal does not come back unchanged");
+    assert_eq!(heard[delay..], sent[..sent.len() - delay], "samples were lost or changed");
+    let device = &looped.device;
+    let promised = device.input_latency + device.output_latency + 2 * device.buffer;
+    println!(
+        "exact: {} frames, bit-exact for {} samples; delay measured {delay} frames = {:.2} ms, calculated {promised}",
+        device.buffer,
+        sent.len() - delay,
+        delay as f64 / device.rate * 1e3,
     );
-    std::fs::write(home.join("config.toml"), config).unwrap();
-    let program = std::process::Command::new(env!("CARGO_BIN_EXE_lowline"))
-        .args(["run", "--headless", "--seconds", "7"])
-        .env("LOWLINE_HOME", &home)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_secs(1));
-
-    let device = DeviceSpec { used_inputs: vec![1], used_outputs: vec![0], ..device.clone() };
-    let mut outside = Stream::start(&device).unwrap();
-    let (record, mut recorded): (Producer<f32>, Consumer<f32>) = RingBuffer::new(1 << 19);
-    let tone = Tone { rate: device.rate, index: 0 };
-    add(&mut outside, 0, &device, &lane(&device, None, 0, 1), stage(tone));
-    add(&mut outside, 2, &device, &lane(&device, Some(1), 0, 1), stage(Recorder(record)));
-    std::thread::sleep(Duration::from_secs(2));
-    change(&home.join("config.toml"));
-    std::thread::sleep(Duration::from_secs(2));
-    outside.stop();
-    let output = program.wait_with_output().unwrap();
-    let report = String::from_utf8_lossy(&output.stdout);
-    println!("{}", report.lines().filter(|l| l.contains("load average")).collect::<Vec<_>>().join("\n"));
-    assert!(output.status.success());
-    assert!(!home.join("running").exists(), "not ended properly");
-    std::fs::remove_dir_all(&home).unwrap();
-    let mut signal = vec![0.0; recorded.slots()];
-    recorded.pop_entire_slice(&mut signal).unwrap();
-    signal
 }
 
-fn unchanged(device: &DeviceSpec) {
-    let signal = round_trip(device, |_| {});
-    let part = &signal[signal.len() - (1 << 16)..];
-    let level = part.iter().fold(0.0f32, |a, x| a.max(x.abs()));
-    let distortion = common::thd_n(part, 997.0, device.rate);
-    println!("round trip, {} frames: peak {level:.5}, THD+N {distortion:.1} dB", device.buffer);
-    assert!((level - 0.01).abs() < 1e-4 && distortion < -100.0, "the signal does not come back unchanged");
+/// Switches the lane off through the file while it plays. Once it has faded out, nothing may follow.
+fn off(looped: &Loop, times: usize) {
+    let mut program = Program::start(looped);
+    let mut outside = Outside::start(looped, Signal::Sine(0));
+    let (mut late, mut largest) = (Vec::new(), 0.0f32);
+    for round in 0..times {
+        seconds(0.3);
+        program.switch(false);
+        seconds(0.4);
+        let signal: Vec<f32> = outside.take().iter().map(|x| x[1]).collect();
+        let begin = signal.iter().position(|x| x.abs() > 0.009).expect("it never played");
+        // The sine alone is never exactly zero for so long.
+        let quiet = signal[begin..].windows(32).position(|w| w.iter().all(|x| *x == 0.0));
+        let quiet = begin + quiet.expect("it still plays");
+        let step = |part: &[f32]| part.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        largest = largest.max(step(&signal[begin..]));
+        let rest = &signal[quiet..];
+        if let Some(first) = rest.iter().position(|x| *x != 0.0) {
+            let count = rest.iter().filter(|x| **x != 0.0).count();
+            let peak = rest.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            println!("  round {round}: {count} samples up to {peak:.5}, {first} after the fade-out");
+            late.push(round);
+        }
+        program.switch(true);
+    }
+    outside.stream.stop();
+    program.end();
+    println!(
+        "off: {} frames, sound after the fade-out {} of {times}; largest step {largest:.6}",
+        looped.device.buffer,
+        late.len()
+    );
+    assert!(late.is_empty(), "old sound after the fade-out in rounds {late:?}");
+    // The sine itself moves by 0.0013 per sample.
+    assert!(largest < 0.0015, "a click of {largest}");
 }
 
-/// Switches the lane off through the file while it plays.
-fn switched_off(device: &DeviceSpec) {
-    let signal = round_trip(device, |config| {
-        let text = std::fs::read_to_string(config).unwrap();
-        std::fs::write(config, text + "enabled = false\n").unwrap();
-    });
-    let step = signal.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
-    println!("switched off: largest step {step:.6}");
-    assert!(signal.iter().any(|x| x.abs() > 0.009), "it never played");
-    assert!(signal[signal.len() - 4096..].iter().all(|x| *x == 0.0), "it still plays");
-    // The tone itself moves by 0.00142 per sample.
-    assert!(step < 0.0015, "a click of {step}");
+/// The program starts while nothing plays, and must pass on what is played later. The pauses let
+/// the device sometimes run on and sometimes start from rest.
+fn starts(looped: &Loop, times: usize) {
+    let (mut silent, mut longest) = (Vec::new(), 0.0f64);
+    for round in 0..times {
+        seconds([0.0, 0.1, 0.5, 1.5][round % 4]);
+        let begin = Instant::now();
+        let program = Program::start(looped);
+        longest = longest.max(begin.elapsed().as_secs_f64());
+        let mut outside = Outside::start(looped, Signal::Sine(0));
+        seconds(0.25);
+        let signal = outside.take();
+        outside.stream.stop();
+        program.end();
+        assert!(signal.iter().any(|x| x[0].abs() > 0.009), "the device does not return its output");
+        if !signal.iter().any(|x| x[1].abs() > 0.009) {
+            silent.push(round);
+        }
+    }
+    println!(
+        "starts: {} frames, silent {} of {times}, slowest start {longest:.2} s",
+        looped.device.buffer,
+        silent.len()
+    );
+    assert!(silent.is_empty(), "silent starts: {silent:?}");
 }
 
 fn main() {
     if !std::env::args().any(|a| a == "--ignored" || a == "--include-ignored") {
-        println!("device test ... ignored, needs the virtual device \"BlackHole 2ch\" (--ignored runs it)");
+        println!("device test ... ignored, needs a device with a loopback (--ignored runs it)");
         return;
     }
-    let devices = hal::devices();
-    let device =
-        devices.iter().find(|d| d.uid == "BlackHole2ch_UID").expect("BlackHole 2ch is not installed");
-    assert!(!hal::is_in_use(device.object), "another program uses BlackHole, it could play the test");
-    for buffer in [16, 64, 512] {
+    let setting = |name: &str| std::env::var(name).ok();
+    let looped = setting("LOWLINE_LOOP").expect("LOWLINE_LOOP is not set, see the top of tests/device.rs");
+    let parts: Vec<&str> = looped.rsplitn(3, ',').collect();
+    let [back, out, name] = parts[..] else { panic!("LOWLINE_LOOP: name,output,input") };
+    let place = |text: &str| text.trim().parse::<usize>().unwrap() - 1;
+    let device = hal::devices().into_iter().find(|d| d.name == name).expect("the device is missing");
+    let program = setting("LOWLINE_PROGRAM").unwrap_or(env!("CARGO_BIN_EXE_lowline").into());
+    println!("program {}", Path::new(&program).display());
+    assert!(!hal::is_in_use(device.object), "another program uses the device, it could play the test");
+    assert_eq!(permission::state(), Permission::Granted, "no microphone permission");
+
+    let only = setting("LOWLINE_ONLY");
+    let wanted = |part: &str| only.as_ref().is_none_or(|o| o == part);
+    let times = setting("LOWLINE_TIMES").map_or(20, |t| t.parse().unwrap());
+    let sizes = setting("LOWLINE_BUFFER").map_or(vec![16, 64, 512], |b| vec![b.parse().unwrap()]);
+    for &buffer in &sizes {
         hal::apply(device.object, &Setting::Buffer(buffer)).unwrap();
-        let info = hal::info(device.object).unwrap();
-        let spec = DeviceSpec {
-            object: info.object,
-            uid: info.uid,
-            inputs: info.inputs,
-            outputs: info.outputs,
-            rate: info.rate,
-            buffer: info.buffer,
-            used_inputs: vec![],
-            used_outputs: vec![0],
-        };
-        play_only(&spec);
-        if permission::state() == Permission::Granted {
-            unchanged(&spec);
-            if buffer == 64 {
-                switched_off(&spec);
-            }
+        let looped = Loop { device: hal::info(device.object).unwrap(), out: place(out), back: place(back) };
+        if wanted("callback") {
+            callback(&looped);
         }
-    }
-    if permission::state() != Permission::Granted {
-        println!("round trip ... SKIPPED: this program has no microphone permission");
+        if wanted("exact") {
+            exact(&looped);
+        }
+        if wanted("off") {
+            off(&looped, times);
+        }
+        if wanted("starts") && buffer == sizes[0] {
+            starts(&looped, times);
+        }
     }
     println!("device test ... ok");
 }
