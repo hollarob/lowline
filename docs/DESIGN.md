@@ -135,14 +135,19 @@ listeners and settings begin anew. That is tested with simulated devices only. L
   - The filter is measured with clicks by two more copies of the plugin on a thread of its own, while the plugin plays.
     Both must agree within -80 dB, with quiet and with loud noise, because a copy may have read its settings wrongly. After three
     failures the plugin runs itself, and the menu says so.
-  - The filter lies next to the settings (`<lane>-<slot>.<sample rate>.filter`) and counts only for the same settings, version of the
-    plugin and sample rate. Then a lane starts without loading the plugin. If the plugin is not installed, the
-    lane is silent all the same.
+  - There is one file for each sample rate of the device, next to the settings (`<lane>-<slot>.<sample rate>.filter`).
+    It counts only for the same settings and version of the plugin. The same two copies measure all rates, first the
+    one that plays. So a lane starts, and a device changes its sample rate or buffer, without loading the plugin.
+    If the plugin is not installed, the lane is silent all the same.
+  - That also saves the disk: SoundID writes 11 MB whenever it is loaded with its settings (it rewrites its `cfg.json` five
+    times), but nothing for another sample rate. A changed setting costs about 32 MB with the window and both copies.
   - For its window the plugin is loaded and plays itself, so that changes are heard at once. After it closes, the
     filter is measured again if anything has changed.
   - The change between both happens inside the running lane (`swap.rs`): the new one listens until it has filled up, then
     5 ms of crossfade. Largest difference in a simulation: -116 dBFS.
   - The first 512 samples of the filter are computed directly, the rest in parts of 512 with the FFT, so nothing is delayed.
+    At 16 frames and 48 kHz this takes 0.35 % of a performance core (measured alone), its longest block 6 of 333 us;
+    at 192 kHz 11 of 83 us.
 - When it runs itself, SoundID Reference spreads its work over four threads of its own. With 16 frames that is 8.5 to 9 % of a performance core
   (measured on an M3 Pro). When the Mac is idle, macOS moves the same work to the slower efficiency cores, and the
   activity monitor shows 25 to 28 %, for the same number of instructions.

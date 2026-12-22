@@ -251,9 +251,10 @@ fn its_filter_replaces_it() {
     for mode in *b"234" {
         let mut state = state.clone();
         state[place] = mode;
-        for rate in [44_100.0, 48_000.0, 96_000.0] {
-            let mut plugin = open(id);
-            plugin.set_state(&state).unwrap();
+        // One instance for all rates, as in the program.
+        let mut plugin = open(id);
+        plugin.set_state(&state).unwrap();
+        for rate in [48_000.0, 44_100.0, 88_200.0, 96_000.0, 176_400.0, 192_000.0] {
             let mut processor = plugin.prepare(stereo(rate, block())).unwrap();
             let (filter, error) = measure(processor.as_mut(), 2, rate, || run_loop(0.2)).unwrap();
             println!(
@@ -282,13 +283,14 @@ fn unloading_frees_everything() {
         run_loop(0.1);
         plugin
     };
+    // SoundID writes 10 MB to the disk whenever it is loaded with its settings, so there are only a few rounds.
     // What an instance needs that is not freed.
     drop(round());
     let before = allocated().0;
-    let kept: Vec<Instance> = (0..5).map(|_| round()).collect();
-    let size = (allocated().0 - before) as f64 / 5.0;
+    let kept: Vec<Instance> = (0..2).map(|_| round()).collect();
+    let size = (allocated().0 - before) as f64 / 2.0;
     drop(kept);
-    let growth = growth(5, 20, || drop(round()));
+    let growth = growth(1, 6, || drop(round()));
     println!("an instance has {size} bytes; more per load: {growth:?}");
     // SoundID itself leaves about 45 KB behind.
     assert!(growth.bytes < size / 10.0, "memory grows with every load");

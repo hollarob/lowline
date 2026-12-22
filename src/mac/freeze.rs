@@ -19,7 +19,7 @@ const WAIT: Duration = Duration::from_millis(200);
 const TRIES: u32 = 3;
 
 /// A copy of the plugin with the part that processes audio.
-type Copied = (Box<dyn Processor>, Instance);
+pub type Copied = (Box<dyn Processor>, Instance);
 
 /// What is known about the filter of one plugin in a lane.
 #[derive(Default)]
@@ -27,7 +27,9 @@ pub struct Freeze {
     /// Fits the settings on disk and the sample rate.
     pub filter: Option<Arc<Filter>>,
     pub measuring: Option<Receiver<Measured>>,
-    pub failures: u32,
+    /// The sample rates that are measured next.
+    rates: Vec<f64>,
+    failures: u32,
     /// Why the plugin has to run itself.
     pub refused: Option<String>,
     /// The way into the running lane with this number.
@@ -39,14 +41,20 @@ pub struct Freeze {
 
 /// The copies come back with the result, because plugins are freed on the main thread.
 pub struct Measured {
+    pub rate: f64,
     pub result: Result<Filter, String>,
-    copies: Vec<Copied>,
+    pub copies: Vec<Copied>,
 }
 
 impl Freeze {
+    pub fn known(filter: Arc<Filter>) -> Self {
+        Self { filter: Some(filter), ..Self::default() }
+    }
+
     /// The settings have changed.
     pub fn forget(&mut self) {
         (self.filter, self.measuring, self.failures, self.refused) = (None, None, 0, None);
+        self.rates.clear();
     }
 
     /// True if it makes sense to measure (again).
@@ -62,11 +70,44 @@ impl Freeze {
     }
 
     /// The result of the measurement, if it is there by now.
-    pub fn take_result(&mut self) -> Option<Result<Filter, String>> {
-        let Measured { result, copies } = self.measuring.as_ref()?.try_recv().ok()?;
+    pub fn take_result(&mut self) -> Option<Measured> {
+        let mut measured = self.measuring.as_ref()?.try_recv().ok()?;
         self.measuring = None;
-        let latency = copies.first().map_or(0.0, |(_, instance)| instance.latency());
-        Some(result.map(|filter| Filter { latency, ..filter }))
+        let latency = measured.copies.first().map_or(0.0, |(_, instance)| instance.latency());
+        measured.result = measured.result.map(|filter| Filter { latency, ..filter });
+        Some(measured)
+    }
+
+    /// Measures at the first of these rates, the others follow with `go_on`. SoundID writes 10 MB to the
+    /// disk whenever a copy is loaded, but nothing for another rate.
+    pub fn start(
+        &mut self,
+        id: PluginId,
+        state: Option<&[u8]>,
+        channels: usize,
+        rates: Vec<f64>,
+    ) -> Result<(), String> {
+        let &rate = rates.first().ok_or("its device has no sample rate")?;
+        let copies = vec![copy(id, state, channels, rate)?, copy(id, state, channels, rate)?];
+        self.rates = rates;
+        self.rates.remove(0);
+        self.measuring = Some(spawn(copies, channels, rate)?);
+        Ok(())
+    }
+
+    /// Measures at one more rate, `first` if that is still missing.
+    pub fn go_on(&mut self, copies: Vec<Copied>, channels: usize, first: f64) -> Result<(), String> {
+        if self.rates.is_empty() {
+            return Ok(());
+        }
+        let rate = self.rates.remove(self.rates.iter().position(|r| *r == first).unwrap_or(0));
+        let again = |(processor, mut instance): Copied| {
+            drop(processor);
+            Ok((instance.prepare(format(channels, rate))?, instance))
+        };
+        let copies = copies.into_iter().map(again).collect::<Result<_, String>>()?;
+        self.measuring = Some(spawn(copies, channels, rate)?);
+        Ok(())
     }
 }
 
@@ -76,28 +117,27 @@ pub fn fingerprint(state: &[u8], version: &str) -> u64 {
     bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
 }
 
-/// Measures with two copies of the plugin, on a thread of its own. Loads them at once.
-pub fn start(
-    id: PluginId,
-    state: Option<&[u8]>,
-    channels: usize,
-    rate: f64,
-) -> Result<Receiver<Measured>, String> {
-    let copies = [copy(id, state, channels, rate)?, copy(id, state, channels, rate)?];
+/// Measures with the copies of the plugin on a thread of its own.
+fn spawn(mut copies: Vec<Copied>, channels: usize, rate: f64) -> Result<Receiver<Measured>, String> {
     let (send, receive) = channel();
     let work = move || {
-        let mut copies = copies;
         std::thread::sleep(WAIT);
-        let [(first, _), (second, _)] = &mut copies;
-        let result = both(first.as_mut(), second.as_mut(), channels, rate);
+        let result = match copies.as_mut_slice() {
+            [(first, _), (second, _)] => both(first.as_mut(), second.as_mut(), channels, rate),
+            _ => Err("it takes two copies".into()),
+        };
         // If nobody waits for it any more, the copies go back to the main thread to be freed there.
-        if let Err(lost) = send.send(Measured { result, copies: copies.into() }) {
+        if let Err(lost) = send.send(Measured { rate, result, copies }) {
             let lost = lost.0;
             super::events::on_main(move || drop(lost));
         }
     };
     std::thread::Builder::new().name("measure".into()).spawn(work).map_err(|e| e.to_string())?;
     Ok(receive)
+}
+
+fn format(channels: usize, rate: f64) -> Format {
+    Format { rate, channels_in: channels, channels_out: channels, frames: measure::block() }
 }
 
 fn copy(id: PluginId, state: Option<&[u8]>, channels: usize, rate: f64) -> Result<Copied, String> {
@@ -110,8 +150,7 @@ fn copy(id: PluginId, state: Option<&[u8]>, channels: usize, rate: f64) -> Resul
     if let Some(state) = state {
         instance.set_state(state)?;
     }
-    let format = Format { rate, channels_in: channels, channels_out: channels, frames: measure::block() };
-    Ok((instance.prepare(format)?, instance))
+    Ok((instance.prepare(format(channels, rate))?, instance))
 }
 
 fn both(

@@ -903,7 +903,7 @@ impl Engine {
             loaded: Instant::now(),
             opening: false,
             saved: None,
-            freeze: Some(Freeze { filter: Some(filter), ..Freeze::default() }),
+            freeze: Some(Freeze::known(filter)),
         };
         self.plugins.insert(key.clone(), plugin);
     }
@@ -934,28 +934,30 @@ impl Engine {
         let Some(wanted) = lane.spec.plugins.get(key.1).cloned() else { return false };
         let Some(device) = self.devices.iter().find(|d| d.spec.uid == lane.spec.clock) else { return false };
         let (lane, rate, frames) = (lane.id, device.spec.rate, device.spec.buffer as usize);
+        let object = device.spec.object;
         let channels = wanted.channels_in;
 
         let Some(plugin) = self.plugins.get_mut(key) else { return false };
         let is_idle = plugin.saved.is_none() && !plugin.opening && !plugin.has_editor();
         let is_settled = plugin.loaded.elapsed() >= SETTLE;
         let Some(freeze) = &mut plugin.freeze else { return false };
-        if let Some(result) = freeze.take_result() {
-            match result {
-                // It may have been measured with settings that were changed since.
-                Ok(_) if !is_idle => {}
+        if let Some(measured) = freeze.take_result() {
+            if !is_idle {
+                // It was perhaps measured with settings that have changed since.
+                return true;
+            }
+            match measured.result {
                 Ok(mut filter) => {
                     let Some((fingerprint, _)) = self.fingerprint(key, wanted.id) else { return false };
                     filter.fingerprint = fingerprint;
+                    let path = self.home.plugin_filter(&key.0, key.1, filter.rate);
                     let title = "The filter is not saved";
                     let text = "It is measured again at the next start. Check the free space on the disk.";
-                    let path = self.home.plugin_filter(&key.0, key.1, filter.rate);
                     match store::write(&path, &filter.to_bytes(), false) {
                         Ok(()) => self.problems.remove("filter"),
                         Err(e) => self.problems.insert("filter", Problem::new(title, text, e.to_string())),
                     };
-                    // The device may have changed its sample rate since the measurement began. Then the filter
-                    // is for the next time, and the one for the new rate is measured now.
+                    // The others are for the time when the device changes its sample rate.
                     if filter.rate == rate
                         && filter.channels == channels
                         && let Some(freeze) = self.plugins.get_mut(key).and_then(|p| p.freeze.as_mut())
@@ -963,7 +965,17 @@ impl Engine {
                         freeze.filter = Some(Arc::new(filter));
                     }
                 }
-                Err(why) => freeze.failed(why),
+                Err(why) if measured.rate == rate => {
+                    freeze.failed(why);
+                    return true;
+                }
+                // Without a filter for that rate, the plugin plays itself there and is measured again.
+                Err(why) => eprintln!("no filter at {} Hz: {why}", measured.rate),
+            }
+            if let Some(freeze) = self.plugins.get_mut(key).and_then(|p| p.freeze.as_mut())
+                && let Err(why) = freeze.go_on(measured.copies, channels, rate)
+            {
+                eprintln!("no filter for the other sample rates: {why}");
             }
             return true;
         }
@@ -971,15 +983,19 @@ impl Engine {
             let Some((fingerprint, _)) = self.fingerprint(key, wanted.id) else { return false };
             let stored = self.stored_filter(key, fingerprint, channels, rate);
             let state = std::fs::read(self.home.plugin_state(&key.0, key.1)).ok();
+            // All rates of the device, so that a change needs no plugin; first the one that plays.
+            let clock = self.infos.iter().find(|d| d.object == object);
+            let others = clock.into_iter().flat_map(|d| d.rates.iter().copied());
+            let others = others.filter(|r| *r != rate && (44_100.0..=192_000.0).contains(r));
+            let rates = std::iter::once(rate).chain(others).collect();
             let Some(freeze) = self.plugins.get_mut(key).and_then(|p| p.freeze.as_mut()) else {
                 return false;
             };
             if stored.is_some() {
                 freeze.filter = stored;
             } else {
-                match freeze::start(wanted.id, state.as_deref(), channels, rate) {
-                    Ok(receiver) => freeze.measuring = Some(receiver),
-                    Err(why) => freeze.failed(why),
+                if let Err(why) = freeze.start(wanted.id, state.as_deref(), channels, rates) {
+                    freeze.failed(why);
                 }
             }
             return true;
@@ -1004,7 +1020,7 @@ impl Engine {
             (Some(_), Loading::Ready { instance, .. }) => {
                 let name = instance.name().to_string();
                 plugin.loading = Loading::Frozen { name };
-                false
+                busy
             }
             (None, Loading::Ready { instance, .. }) if freeze.plays_filter => {
                 if !is_settled {
@@ -1200,7 +1216,7 @@ mod tests {
             rate: 48_000.0,
             buffer: 64,
             buffer_range: (16, 4096),
-            rates: vec![48_000.0],
+            rates: vec![48_000.0, 96_000.0],
             input_latency: 0,
             output_latency: 0,
             problem: None,
@@ -1538,7 +1554,9 @@ mod tests {
         engine.tend_until("the filter plays", |e| e.is_frozen() && e.plays_filter());
         assert_eq!(engine.filter_rate(), Some(96_000.0), "a filter of another sample rate plays");
 
-        // Both are known now, so the plugin is not needed for either.
+        // Both are known soon, so the plugin is not needed for either.
+        let both = [48_000.0, 96_000.0].map(|rate| engine.home.plugin_filter("A", 0, rate));
+        engine.tend_until("both are known", |_| both.iter().all(|file| file.exists()));
         let pump = engine.change_device(pump, 48_000.0, 64);
         assert!(engine.is_frozen());
         assert_eq!(engine.filter_rate(), Some(48_000.0));
