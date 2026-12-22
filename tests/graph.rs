@@ -6,7 +6,7 @@ use assert_no_alloc::assert_no_alloc;
 use common::*;
 use lowline::core::build::{Stage, build};
 use lowline::core::graph::{DeviceGraph, Handle, Processor};
-use lowline::core::link::Side;
+use lowline::core::link::{Side, target_delay};
 use lowline::core::plan::*;
 use lowline::core::stats::LaneStats;
 use lowline::core::util::Planar;
@@ -45,6 +45,13 @@ impl Device {
         }
         assert_no_alloc(|| self.graph.process(&self.input, &mut self.output, self.side.frames, self.next));
         self.position += self.side.frames as u64;
+        self.next = self.clock.next();
+    }
+
+    /// Leaves out `blocks` callbacks. The world goes on, so their samples are lost.
+    fn skip(&mut self, blocks: u64) {
+        self.position += blocks * self.side.frames as u64;
+        self.clock.count += blocks - 1;
         self.next = self.clock.next();
     }
 }
@@ -350,6 +357,233 @@ fn three_devices_with_different_rates() {
         // 500 Hz at half scale: 0.033 per sample at 48 kHz.
         assert!(largest_step(&heard[device]) < 0.036);
         assert_eq!(*heard[device].last().unwrap(), 0.0);
+    }
+}
+
+/// Lanes are switched as the control thread does it: a lane starts again only after its old node has
+/// come back. Switches come in quick succession, also in the middle of a fade or between two callbacks.
+#[test]
+fn quick_switching_leaves_the_running_lane_alone() {
+    const FRAMES: usize = 16;
+    const LEVEL: f32 = 0.5;
+    const FADE: u64 = 240; // 5 ms at 48 kHz
+    const GAINS: [f32; 4] = [1.0, 0.8, 0.6, 0.4];
+    #[derive(Clone, Copy)]
+    enum State {
+        Off,
+        On { id: u64, since: u64 },
+        Closing { id: u64, at: u64 },
+    }
+    // Output 0 is the running lane with noise, outputs 1 to 4 are the switched lanes with a constant
+    // input, so that every change on them comes from a fade. Output 5 is used by nobody.
+    let source = |channel: usize, i: u64| if channel == 0 { noise(0, i) } else { LEVEL };
+    let mut devices = [Device::new("main", 48_000.0, 0.0, FRAMES, 2, 6)];
+    let mut stats = vec![Arc::downgrade(&install(0, &lane(&[0], &[tap(0, 0, 1.0)]), vec![], &mut devices))];
+    let mut plugins = Vec::new();
+    let mut lanes = [State::Off; 4];
+    let mut last = [0.0f32; 6];
+    let mut random = Random(0x5EED);
+    let (mut added, mut returned) = (Vec::new(), Vec::new());
+    let (mut switches, mut cut_short, mut full) = (0, 0, 0);
+
+    // One callback, all checks on its output, then what has come back.
+    let mut run = |device: &mut Device, lanes: &mut [State; 4], returned: &mut Vec<u64>| {
+        let start = device.position;
+        device.block(&source);
+        if start >= FADE {
+            for (i, x) in device.output.ch(0).iter().enumerate() {
+                assert_eq!(x.to_bits(), noise(0, start + i as u64).to_bits(), "disturbed at {start} + {i}");
+            }
+        }
+        assert!(device.output.ch(5).iter().all(|x| *x == 0.0));
+        for (index, state) in lanes.iter().enumerate() {
+            let channel = index + 1;
+            let top = LEVEL * GAINS[index];
+            for x in device.output.ch(channel) {
+                let step = (x - last[channel]).abs();
+                assert!(step <= top / FADE as f32 + 1e-6, "lane {index} jumps by {step} at {start}");
+                assert!((0.0..=top).contains(x), "lane {index} plays {x} at {start}");
+                last[channel] = *x;
+            }
+            match *state {
+                State::Off => assert!(device.output.ch(channel).iter().all(|x| *x == 0.0), "not silent"),
+                State::On { since, .. } if start >= since + FADE => {
+                    assert!(device.output.ch(channel).iter().all(|x| *x == top), "lane {index} at {start}");
+                }
+                State::On { .. } => {}
+                State::Closing { at, .. } => {
+                    assert!(start <= at + FADE, "lane {index} does not come back");
+                }
+            }
+        }
+        while let Some(node) = device.handle.take_returned() {
+            let id = node.id();
+            let state = lanes.iter_mut().find(|s| matches!(s, State::Closing { id: i, .. } if *i == id));
+            *state.expect("only a closed lane comes back, and only once") = State::Off;
+            returned.push(id);
+        }
+    };
+
+    while switches < 600 {
+        let index = (random.next() * 4.0) as usize;
+        let position = devices[0].position;
+        match lanes[index] {
+            State::Off => {
+                let id = 2 * (switches + 1);
+                let mut spec = lane(&[1], &[tap(0, index + 1, GAINS[index])]);
+                let mut stages = Vec::new();
+                // Half of them with a plugin, which must be freed with its lane.
+                if index >= 2 {
+                    let (stage, _, dropped) = gain(1.0);
+                    spec.plugins = vec![plugin(1, 1)];
+                    stages.push(stage);
+                    plugins.push(dropped);
+                }
+                stats.push(Arc::downgrade(&install(id, &spec, stages, &mut devices)));
+                added.push(id);
+                lanes[index] = State::On { id, since: position };
+                switches += 1;
+            }
+            State::On { id, since } => {
+                devices[0].handle.close(id).unwrap();
+                *(if position < since + FADE { &mut cut_short } else { &mut full }) += 1;
+                lanes[index] = State::Closing { id, at: position };
+                switches += 1;
+            }
+            // The control thread waits for it.
+            State::Closing { .. } => {}
+        }
+        // None at all now and then, so that several switches reach the same callback.
+        for _ in 0..(random.next() * 12.0) as usize {
+            run(&mut devices[0], &mut lanes, &mut returned);
+        }
+    }
+    assert!(cut_short > 50 && full > 50, "{cut_short} cut short, {full} at full level");
+
+    for state in &mut lanes {
+        if let State::On { id, .. } = *state {
+            devices[0].handle.close(id).unwrap();
+            *state = State::Closing { id, at: devices[0].position };
+        }
+    }
+    for _ in 0..40 {
+        run(&mut devices[0], &mut lanes, &mut returned);
+    }
+    assert!(lanes.iter().all(|s| matches!(s, State::Off)));
+    returned.sort_unstable();
+    assert_eq!(returned, added);
+
+    devices[0].handle.close(0).unwrap();
+    for _ in 0..FADE as usize / FRAMES + 1 {
+        devices[0].block(&source);
+    }
+    assert_eq!(devices[0].handle.take_returned().expect("the running lane comes back").id(), 0);
+    devices[0].block(&source);
+    for channel in 0..6 {
+        assert!(devices[0].output.ch(channel).iter().all(|x| *x == 0.0), "output {channel} is not silent");
+    }
+    let [device] = devices;
+    assert!(device.graph.into_nodes().is_empty());
+    assert!(stats.iter().all(|s| s.strong_count() == 0), "a node or a link was not freed");
+    assert!(plugins.iter().all(|p| Arc::strong_count(p) == 1), "a plugin was not freed");
+}
+
+/// What a lane heard whose source device stopped from second 3 to second 5.
+struct Interrupted {
+    /// Time and the three outputs of every sample.
+    heard: Vec<(f64, [f32; 3])>,
+    stopped: f64,
+    back: f64,
+    /// When the clicks before and after the stop were played into the source.
+    clicks: [f64; 2],
+    stats: Arc<LaneStats>,
+}
+
+/// The source sends a level that is positive before the stop and negative after it, so that old audio
+/// shows, then a 500 Hz sine and two clicks. `late` moves the stop against the callbacks.
+fn source_stops(source_frames: usize, main_frames: usize, late: f64) -> Interrupted {
+    let (source_rate, source_ppm, main_ppm) = (44_100.0, -60.0, 40.0);
+    let mut spec = lane(&[], &[tap(0, 0, 1.0), tap(1, 1, 1.0), tap(2, 2, 1.0)]);
+    spec.channels = 3;
+    let channels = (0..3).map(|c| InputTap { lane: c, device: c }).collect();
+    spec.remote_inputs = vec![Remote { uid: "source".into(), channels }];
+    let mut devices = [
+        Device::new("main", 48_000.0, main_ppm, main_frames, 0, 3),
+        Device::new("source", source_rate, source_ppm, source_frames, 3, 0),
+    ];
+    let stats = install(0, &spec, vec![], &mut devices);
+    let main_actual = 48_000.0 * (1.0 + main_ppm * 1e-6);
+    let source_actual = source_rate * (1.0 + source_ppm * 1e-6);
+    let start = devices[1].clock.due() - source_frames as f64 / source_actual;
+    // A sample is captured one block before the callback that delivers it.
+    let captured = |index: u64| start + (index as f64 - source_frames as f64) / source_actual;
+    let clicks = [2, 10].map(|second| second * source_rate as u64);
+
+    let mut heard = Vec::new();
+    let (mut stopped, mut back) = (f64::MAX, f64::MAX);
+    while devices[0].next < start + 13.0 {
+        if back == f64::MAX && devices[1].next >= start + 3.0 + late {
+            stopped = devices[1].next;
+            devices[1].skip((2.0 * source_rate / source_frames as f64) as u64);
+            back = devices[1].next;
+        }
+        let next = usize::from(devices[1].next < devices[0].next);
+        let level = if back == f64::MAX { 0.5 } else { -0.5 };
+        let due = devices[0].clock.due() - main_frames as f64 / main_actual;
+        devices[next].block(&|channel, i| match channel {
+            0 => level,
+            1 => sine(500.0, source_rate, i),
+            _ => f32::from(clicks.contains(&i)),
+        });
+        if next == 0 {
+            let out = &devices[0].output;
+            heard.extend(
+                (0..main_frames)
+                    .map(|i| (due + i as f64 / main_actual, [out.ch(0)[i], out.ch(1)[i], out.ch(2)[i]])),
+            );
+        }
+    }
+    Interrupted { heard, stopped, back, clicks: clicks.map(captured), stats }
+}
+
+/// A source device that stops for two seconds and returns: across two clocks and two sample rates.
+#[test]
+fn a_source_that_stops_is_silent_and_comes_back_in_time() {
+    let (source_rate, source_frames, main_frames) = (44_100.0, 64, 32);
+    let run = source_stops(source_frames, main_frames, 0.0);
+    let source = Side { rate: source_rate, frames: source_frames };
+    let main = Side { rate: 48_000.0, frames: main_frames };
+    let target = |margin: f64| target_delay(source, main, margin) / source_rate;
+    let underruns = run.stats.underruns.load(Relaxed);
+    assert!((1..=2).contains(&underruns), "{underruns} underruns");
+    assert_eq!(run.stats.faults(), underruns, "no overruns");
+
+    // What was on the way still arrives, and the last sample decays over 64 frames.
+    let drained = run.stopped + target(0.001) + 2.0 * 32.0 / 48_000.0 + 64.0 / 48_000.0;
+    let gone: Vec<_> = run.heard.iter().filter(|(t, _)| (drained..run.back).contains(t)).collect();
+    assert!(gone.len() > 90_000);
+    assert!(gone.iter().all(|(_, x)| *x == [0.0; 3]), "sound without a source");
+
+    let after: Vec<_> = run.heard.iter().filter(|(t, _)| *t >= run.back).collect();
+    assert!(after.iter().all(|(_, x)| x[0] <= 0.0), "audio from before the stop");
+    let settled: Vec<f32> =
+        after.iter().filter(|(t, _)| *t > run.back + 5.0).map(|(_, x)| x[1]).take(1 << 16).collect();
+    let expected = 500.0 * (1.0 - 60e-6) / (1.0 + 40e-6);
+    let found = frequency(&settled, expected, 48_000.0);
+    let distortion = thd_n(&settled, found, 48_000.0);
+    assert!(distortion < -90.0, "THD+N {distortion}");
+    let played: Vec<f32> = run.heard.iter().map(|(_, x)| x[1]).collect();
+    // 500 Hz at half scale moves 0.033 per sample; a click would be up to 0.5.
+    assert!(largest_step(&played) < 0.04, "step {}", largest_step(&played));
+
+    // The margin of 1 ms has grown by half with each underrun.
+    for (click, margin) in run.clicks.into_iter().zip([0.001, 0.001 * 1.5f64.powi(underruns as i32)]) {
+        let near = run.heard.iter().filter(|(t, _)| (click..click + 0.1).contains(t));
+        let (time, _) = near.max_by(|a, b| a.1[2].abs().total_cmp(&b.1[2].abs())).unwrap();
+        let delay = time - click;
+        println!("delay {:.3} ms, target {:.3} ms", delay * 1e3, target(margin) * 1e3);
+        // The same bound as for the link alone.
+        assert!((delay - target(margin)).abs() < 0.0005, "delay {delay} instead of {}", target(margin));
     }
 }
 

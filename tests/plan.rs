@@ -174,6 +174,47 @@ fn switching_a_lane_leaves_the_others_alone() {
 }
 
 #[test]
+fn a_reload_touches_only_what_changed() {
+    let lane = |name: &str, rest: &str| format!("[[lane]]\nname = \"{name}\"\n{rest}\n");
+    let plugin = |id: &str| format!("[[lane.plugin]]\nid = \"aufx/{id}/Manu\"\n");
+    let devices = "[device.main]\nuid = \"main-uid\"\n[device.extra]\nuid = \"extra-uid\"\n\
+                   [device.third]\nuid = \"third-uid\"\n";
+    let keep = lane("Keep", "inputs = [\"main:1\"]\noutputs = [\"main:1\", { to = \"third:1\", from = 1 }]");
+    let chain = lane("Chain", "inputs = [\"main:2\"]\noutputs = [\"main:3\"]") + &plugin("abcd");
+    let moved = lane("Move", "inputs = [\"main:2\"]\noutputs = [\"extra:1\"]");
+    // It shares its channels, so that the main device stays as it is without it.
+    let gone = lane("Gone", "inputs = [\"main:1\"]\noutputs = [\"main:3\"]");
+    let old = lane("Old", "inputs = [\"main:1\"]\noutputs = [\"main:4\"]");
+    let before = [devices, &keep, &chain, &moved, &gone, &old].concat();
+    let after = [
+        devices,
+        &keep,
+        &(chain.clone() + &plugin("efgh")),
+        &moved.replace("extra:1", "extra:2"),
+        &old.replace("Old", "New"),
+    ]
+    .concat();
+    let third = DeviceInfo { inputs: 0, outputs: 2, ..device(5, "third-uid", "Monitor") };
+    let present = [main_device(1), extra_device(9), third];
+
+    let mut world = World::default();
+    world.reconcile(&before, &present);
+    assert_eq!(world.running(), ["Chain", "Gone", "Keep", "Move", "Old"]);
+    let (_, changes) = world.reconcile(&after, &present);
+    assert_eq!(changes.stop_lanes, ["Chain", "Move", "Gone", "Old"]);
+    let started: Vec<&str> = changes.start_lanes.iter().map(|l| l.0.as_str()).collect();
+    assert_eq!(started, ["Chain", "Move", "New"]);
+    // Only the second device uses another channel now.
+    assert_eq!(changes.stop_devices, ["extra-uid"]);
+    let opened: Vec<&str> = changes.start_devices.iter().map(|d| d.uid.as_str()).collect();
+    assert_eq!(opened, ["extra-uid"]);
+    assert_eq!(world.running(), ["Chain", "Keep", "Move", "New"]);
+    // The same file once more changes nothing.
+    let (_, changes) = world.reconcile(&after, &present);
+    assert!(changes.is_empty(), "{changes:?}");
+}
+
+#[test]
 fn a_change_of_bypass_or_name_only() {
     let mut world = World::default();
     let with_plugin = CONFIG.replace(
