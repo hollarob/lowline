@@ -14,6 +14,7 @@ use crate::core::menu::{DeviceView, LaneView, PluginView, Problem, View};
 use crate::core::plan::*;
 use crate::core::stats::{DeviceStats, LaneStats};
 use crate::core::store::{self, Home};
+use crate::core::watch::{Retry, Watch};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -22,6 +23,8 @@ use std::time::{Duration, Instant};
 /// Longest wait for lanes to fade out: far more than two of the largest blocks.
 const FADE_PATIENCE: Duration = Duration::from_millis(300);
 const WATCHDOG: Duration = Duration::from_secs(5);
+/// After a start, how often to look whether the device plays. The menu says so then.
+const LOOK: Duration = Duration::from_millis(50);
 /// A plugin gets this long with the event loop before it processes audio. SoundID Reference finishes
 /// loading there and holds up its own processing meanwhile: without the pause, every start of the menu
 /// bar program had a gap of 1.4 to 1.8 ms.
@@ -33,7 +36,6 @@ pub type SlotKey = (String, usize);
 
 enum Loading {
     Pending,
-    // The window must go before the plugin does.
     Ready { editor: Option<Editor>, instance: Instance },
     Failed(Reason),
 }
@@ -53,8 +55,13 @@ struct Plugin {
 struct RunningDevice {
     spec: DeviceSpec,
     stream: Stream,
-    /// Blocks at the last look of the watchdog.
-    seen: u64,
+    started: Instant,
+}
+
+impl RunningDevice {
+    fn blocks(&self) -> u64 {
+        self.stream.stats().blocks.load(Relaxed)
+    }
 }
 
 struct RunningLane {
@@ -72,6 +79,8 @@ pub struct Engine {
     pub config_error: Option<Problem>,
     /// Other problems, by topic.
     pub problems: BTreeMap<&'static str, Problem>,
+    /// Plugins whose settings could not be written.
+    unsaved: BTreeMap<SlotKey, Problem>,
     /// All lanes are off after repeated crashes, until the user switches one on.
     pub paused: bool,
     asleep: bool,
@@ -85,7 +94,9 @@ pub struct Engine {
     system_listener: Option<Listener>,
     listeners: Vec<Listener>,
     next: u64,
-    retries: u32,
+    pub retry: Retry,
+    watch: Watch,
+    looking: bool,
     watching: bool,
     saving: bool,
 }
@@ -98,6 +109,7 @@ impl Engine {
             config_text: None,
             config_error: None,
             problems: BTreeMap::new(),
+            unsaved: BTreeMap::new(),
             paused,
             asleep: false,
             plan: Plan::default(),
@@ -110,7 +122,9 @@ impl Engine {
             system_listener: None,
             listeners: Vec::new(),
             next: 0,
-            retries: 0,
+            retry: Retry::default(),
+            watch: Watch::default(),
+            looking: false,
             watching: false,
             saving: false,
         }
@@ -180,8 +194,10 @@ impl Engine {
 
     pub fn reconcile(&mut self) {
         self.read_config();
+        // First, so that no change after this is missed.
+        self.listen_to_system();
         self.infos = if self.asleep { Vec::new() } else { hal::devices() };
-        self.listen();
+        self.listen_to_devices();
         self.change_settings();
         self.update_plugins();
 
@@ -189,6 +205,7 @@ impl Engine {
         let infos = std::mem::take(&mut self.infos);
         let mut plan = plan(&config, &infos, self.paused, |lane, spec| self.is_ready(lane, spec));
         self.infos = infos;
+        self.watch.keep(|object| plan.devices.iter().any(|d| d.object == object));
         self.stop_what_changed(&plan);
         let failed = self.start_what_is_missing(&plan);
         for (name, wanted) in &mut plan.lanes {
@@ -199,27 +216,44 @@ impl Engine {
         self.plan = plan;
         self.unload_plugins();
 
-        if failed {
-            // The device may need a moment, for example after waking up.
-            let delay = Duration::from_secs(1 << self.retries.min(5));
-            self.retries += 1;
-            events::on_main_after(delay, events::changed);
-        } else {
-            self.retries = 0;
+        // The device may need a moment, for example after waking up.
+        if let Some((delay, number)) = self.retry.after(failed) {
+            events::on_main_after(delay, move || app::with(move |app| app.retry(number)));
         }
+        self.start_looking();
         self.start_watchdog();
     }
 
-    fn listen(&mut self) {
-        if self.system_listener.is_none() {
-            // Another program may keep the Mac awake while it plays; this one runs all the time and
-            // must not. Without this, macOS would not sleep as long as a lane runs.
-            if let Err(e) = hal::allow_sleep() {
-                let text = "macOS keeps it awake as long as a lane runs.";
-                self.problems.insert("sleep", Problem::new("The Mac does not sleep by itself", text, e));
-            }
-            self.system_listener = Some(Listener::system());
+    fn listen_to_system(&mut self) {
+        if self.system_listener.is_some() {
+            return;
         }
+        // Another program may keep the Mac awake while it plays; this one runs all the time and
+        // must not. Without this, macOS would not sleep as long as a lane runs.
+        match hal::allow_sleep() {
+            Ok(()) => self.problems.remove("sleep"),
+            Err(e) => {
+                let text = "macOS keeps it awake as long as a lane runs.";
+                self.problems.insert("sleep", Problem::new("The Mac does not sleep by itself", text, e))
+            }
+        };
+        self.system_listener = Some(Listener::system());
+    }
+
+    /// The system's audio service has started again. It has forgotten all that it knew of this program:
+    /// callbacks, listeners, buffer sizes, and that the Mac may sleep. The next look at the plan starts
+    /// the devices again.
+    pub fn service_restarted(&mut self) {
+        self.stop_all();
+        self.listeners.clear();
+        self.system_listener = None;
+        self.watch.keep(|_| false);
+        self.tried.clear();
+        self.problems.remove("setting");
+        self.listen_to_system();
+    }
+
+    fn listen_to_devices(&mut self) {
         let found: Vec<u32> =
             self.config.devices.iter().filter_map(|d| find(d, &self.infos)).map(|d| d.object).collect();
         self.listeners.retain(|l| found.contains(&l.object()));
@@ -320,9 +354,10 @@ impl Engine {
     fn close_nodes(&mut self, nodes: Vec<(String, u64)>) {
         let mut open: Vec<(String, u64)> = Vec::new();
         for (uid, id) in nodes {
-            if let Some(device) = self.devices.iter_mut().find(|d| d.spec.uid == uid)
-                && device.stream.handle.close(id).is_ok()
-            {
+            if let Some(device) = self.devices.iter_mut().find(|d| d.spec.uid == uid) {
+                // This fails if the callback takes no commands any more. The node is waited for all the
+                // same: it may still use its plugin until the device is stopped below.
+                let _ = device.stream.handle.close(id);
                 open.push((uid, id));
             }
         }
@@ -364,8 +399,12 @@ impl Engine {
         let mut broken: Vec<(String, Reason)> = Vec::new();
         for spec in changes.start_devices {
             match Stream::start(&spec) {
-                Ok(stream) => self.devices.push(RunningDevice { spec, stream, seen: u64::MAX }),
+                Ok(stream) => {
+                    self.watch.started(spec.object);
+                    self.devices.push(RunningDevice { spec, stream, started: Instant::now() });
+                }
                 Err(error) => {
+                    self.watch.failed(spec.object, &error);
                     let device = self.device_name(|d| d.uid == spec.uid);
                     broken.push((spec.uid.clone(), Reason::DeviceFailed(device, error)));
                 }
@@ -439,21 +478,43 @@ impl Engine {
         }
     }
 
-    /// Starts a device again whose callback is no longer called, which can happen without any
-    /// notification when the system's audio service has trouble. True if there was one.
+    /// Stops a device whose callback is not called (any more), which can happen without any
+    /// notification when the system's audio service has trouble; the next look at the plan starts it
+    /// again. True if anything has changed.
     pub fn watchdog(&mut self) -> bool {
         self.watching = false;
+        let begun = self.notice_first_blocks();
         let mut dead = Vec::new();
-        for device in &mut self.devices {
-            let blocks = device.stream.stats().blocks.load(Relaxed);
-            if device.seen == blocks {
+        for device in &self.devices {
+            if self.watch.is_dead(device.spec.object, device.blocks()) {
                 dead.push(device.spec.uid.clone());
             }
-            device.seen = blocks;
         }
         dead.iter().for_each(|uid| self.stop_device(uid));
         self.start_watchdog();
-        !dead.is_empty()
+        begun || !dead.is_empty()
+    }
+
+    /// Ends when all devices run, or else after a while; then the watchdog is enough.
+    fn start_looking(&mut self) {
+        let is_new = |d: &RunningDevice| !self.watch.runs(d.spec.object) && d.started.elapsed() < WATCHDOG;
+        if !self.looking && self.devices.iter().any(is_new) {
+            self.looking = true;
+            events::on_main_after(LOOK, || app::with(App::look));
+        }
+    }
+
+    /// True if a device has begun to play since the last look.
+    pub fn look(&mut self) -> bool {
+        self.looking = false;
+        let begun = self.notice_first_blocks();
+        self.start_looking();
+        begun
+    }
+
+    fn notice_first_blocks(&mut self) -> bool {
+        let devices = self.devices.iter();
+        devices.fold(false, |begun, d| self.watch.begins(d.spec.object, d.blocks()) | begun)
     }
 
     pub fn sleep(&mut self) {
@@ -499,6 +560,10 @@ impl Engine {
             self.save(&key);
             self.plugins.remove(&key);
         }
+        // Nobody misses the settings of a plugin that is no longer in the configuration.
+        let config = &self.config;
+        let is_configured = |key: &SlotKey| config.lane(&key.0).is_some_and(|l| key.1 < l.plugins.len());
+        self.unsaved.retain(|key, _| is_configured(key));
     }
 
     fn stop_lane_of(&mut self, name: &str) {
@@ -601,6 +666,8 @@ impl Engine {
             Err(reason) => Loading::Failed(reason),
         };
         plugin.loaded = Instant::now();
+        // It has the settings from the disk now; others that could not be written are lost.
+        self.unsaved.remove(key);
         events::on_main_after(SETTLE, || app::with(App::reconcile));
     }
 
@@ -692,11 +759,11 @@ impl Engine {
         });
         let written = result.is_ok();
         match result {
-            Ok(()) => self.problems.remove("plugin"),
+            Ok(()) => self.unsaved.remove(key),
             Err(e) => {
                 let title = format!("{} is not saved", instance.name());
                 let text = "Its settings cannot be written. Check the free space on the disk.";
-                self.problems.insert("plugin", Problem::new(title, text, e))
+                self.unsaved.insert(key.clone(), Problem::new(title, text, e))
             }
         };
         written
@@ -706,6 +773,21 @@ impl Engine {
 
     fn device_stats(&self, uid: &str) -> Option<&'static DeviceStats> {
         self.devices.iter().find(|d| d.spec.uid == uid).map(|d| d.stream.stats())
+    }
+
+    pub fn problems(&self) -> impl Iterator<Item = &Problem> {
+        self.problems.values().chain(self.unsaved.values())
+    }
+
+    /// Why nothing is heard from a lane although its devices were started. None if all of them play.
+    fn waits(&self, lane: &RunningLane) -> Option<Reason> {
+        let devices = self.devices.iter().filter(|d| lane.spec.uses(&d.spec.uid));
+        let name = |object| self.device_name(|d| d.object == object);
+        let reasons = devices.filter_map(|d| self.watch.waits(d.spec.object, &name(d.spec.object)));
+        // A device that fails counts more than one that has just started along with it.
+        let mut reasons: Vec<Reason> = reasons.collect();
+        let failed = reasons.iter().position(|r| *r != Reason::Starting);
+        (!reasons.is_empty()).then(|| reasons.swap_remove(failed.unwrap_or(0)))
     }
 
     pub fn states(&self) -> Vec<(String, LaneState)> {
@@ -721,6 +803,9 @@ impl Engine {
         let Some(lane) = self.lanes.iter().find(|l| l.name == name) else {
             return LaneState::Waiting(Reason::Starting);
         };
+        if let Some(reason) = self.waits(lane) {
+            return LaneState::Waiting(reason);
+        }
         let plugins = self.plugins.iter().filter(|(key, p)| key.0 == name && !p.bypass.load(Relaxed));
         let delay: f64 = plugins
             .map(|(_, p)| match &p.loading {
@@ -771,7 +856,7 @@ impl Engine {
         });
         View {
             config_error: self.config_error.clone(),
-            problems: self.problems.values().cloned().collect(),
+            problems: self.problems().cloned().collect(),
             paused: self.paused,
             lanes: lanes.collect(),
             devices: devices.collect(),
@@ -784,7 +869,8 @@ impl Engine {
         let lanes = self.lanes.iter().map(|l| l.stats.faults());
         let is_clock = |d: &&RunningDevice| self.lanes.iter().any(|l| l.spec.clock == d.spec.uid);
         let devices = self.devices.iter().filter(is_clock).map(|d| d.stream.stats().faults());
-        (!self.lanes.is_empty()).then(|| lanes.chain(devices).sum())
+        let runs = self.lanes.iter().any(|l| self.waits(l).is_none());
+        runs.then(|| lanes.chain(devices).sum())
     }
 
     /// One line per lane and device with all counters, for the command line.
@@ -822,5 +908,215 @@ impl Engine {
             );
         }
         text
+    }
+}
+
+/// With streams that have no device behind them. What CoreAudio is asked for concerns this process only.
+#[cfg(test)]
+mod tests {
+    use super::super::stream::simulated::{Pump, pump, spec};
+    use super::*;
+
+    const X: u32 = u32::MAX - 1;
+    const Y: u32 = u32::MAX - 2;
+
+    fn engine(name: &str) -> Engine {
+        let path = std::env::temp_dir().join(format!("lowline-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path); // Left over from a test that failed.
+        Engine::new(Home::at(path), false)
+    }
+
+    fn info(object: u32, name: &str) -> DeviceInfo {
+        DeviceInfo {
+            object,
+            uid: name.into(),
+            name: name.into(),
+            inputs: 0,
+            outputs: 2,
+            rate: 48_000.0,
+            buffer: 64,
+            buffer_range: (16, 4096),
+            rates: vec![48_000.0],
+            input_latency: 0,
+            output_latency: 0,
+            problem: None,
+        }
+    }
+
+    impl Engine {
+        fn add_device(&mut self, object: u32, name: &str) {
+            let spec = DeviceSpec { object, ..spec(name) };
+            let stream = Stream::new(&spec);
+            self.infos.retain(|i| i.object != object);
+            self.infos.push(info(object, name));
+            self.watch.started(object);
+            self.devices.push(RunningDevice { spec, stream, started: Instant::now() });
+        }
+
+        /// A lane on a device, and if `other` is there, with outputs on that one too.
+        fn add_lane(&mut self, name: &str, clock: &str, other: Option<&str>) {
+            let tap = OutputTap { lane: 0, device: 0, gain: 1.0 };
+            let remote = |uid: &str| Remote { uid: uid.into(), channels: vec![tap] };
+            let spec = LaneSpec {
+                clock: clock.into(),
+                channels: 1,
+                local_inputs: vec![InputTap { lane: 0, device: 0 }],
+                remote_inputs: vec![],
+                plugins: vec![],
+                local_outputs: vec![tap],
+                remote_outputs: other.into_iter().map(remote).collect(),
+                margin_ms: 1.0,
+            };
+            self.plan.lanes.retain(|l| l.0 != name);
+            self.plan.lanes.push((name.into(), Wanted::Run(spec.clone(), vec![])));
+            self.start_lane(name, spec).unwrap();
+        }
+
+        fn pump(&self, name: &str) -> Pump {
+            pump(&self.devices.iter().find(|d| d.spec.uid == name).unwrap().stream)
+        }
+
+        fn runs(&self, lane: &str) -> bool {
+            matches!(self.lane(lane), LaneState::Running { .. })
+        }
+
+        fn has_failed(&self, lane: &str, device: &str) -> bool {
+            matches!(self.lane(lane), LaneState::Waiting(Reason::DeviceFailed(name, _)) if name == device)
+        }
+
+        fn lane(&self, name: &str) -> LaneState {
+            self.states().into_iter().find(|s| s.0 == name).unwrap().1
+        }
+
+        /// Looks until a first block is noticed.
+        fn wait_for_block(&mut self) {
+            let begin = Instant::now();
+            while !self.look() {
+                assert!(begin.elapsed() < Duration::from_secs(10), "no block");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_lane_runs_when_its_devices_play() {
+        let mut engine = engine("play");
+        engine.add_device(X, "X");
+        engine.add_device(Y, "Y");
+        engine.add_lane("A", "X", None);
+        engine.add_lane("B", "X", Some("Y"));
+        assert_eq!(engine.lane("A"), LaneState::Waiting(Reason::Starting));
+        assert!(!engine.look());
+        assert_eq!(engine.view().dropouts, None, "nothing plays that could drop out");
+
+        let _x = engine.pump("X");
+        engine.wait_for_block();
+        assert!(engine.runs("A"));
+        assert_eq!(engine.lane("B"), LaneState::Waiting(Reason::Starting), "half of it is not heard");
+        assert_eq!(engine.view().dropouts, Some(0));
+
+        // The other device never calls back. The watchdog gives it one more look, then stops it.
+        assert!(!engine.watchdog());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(engine.watchdog());
+        assert_eq!(engine.devices.iter().map(|d| d.spec.object).collect::<Vec<_>>(), [X]);
+        // It is started again, and the lane says what is wrong until it plays.
+        engine.add_device(Y, "Y");
+        engine.add_lane("B", "X", Some("Y"));
+        assert!(engine.has_failed("B", "Y") && engine.runs("A"));
+        engine.look();
+        assert!(engine.has_failed("B", "Y"));
+        let _y = engine.pump("Y");
+        engine.wait_for_block();
+        assert!(engine.runs("B"));
+    }
+
+    #[test]
+    fn a_failed_device_counts_more_than_one_that_starts() {
+        let mut engine = engine("both");
+        engine.add_device(X, "X");
+        engine.add_device(Y, "Y");
+        engine.add_lane("A", "X", Some("Y"));
+        engine.watch.failed(Y, "error -1");
+        assert!(engine.has_failed("A", "Y"));
+    }
+
+    #[test]
+    fn a_callback_that_takes_no_commands_is_stopped() {
+        let mut engine = engine("full");
+        engine.add_device(X, "X");
+        engine.add_lane("A", "X", None);
+        let id = engine.lanes[0].id;
+        while engine.devices[0].stream.handle.close(0).is_ok() {}
+        // Else it could go on using the plugins of the lane while those are prepared again.
+        engine.close_nodes(vec![("X".into(), id)]);
+        assert!(engine.devices.is_empty() && engine.lanes.is_empty());
+    }
+
+    #[test]
+    fn a_callback_that_answers_goes_on() {
+        let mut engine = engine("answers");
+        engine.add_device(X, "X");
+        engine.add_lane("A", "X", None);
+        engine.add_lane("B", "X", None);
+        let _x = engine.pump("X");
+        engine.wait_for_block();
+        engine.stop_lane_of("A");
+        assert_eq!(engine.devices.len(), 1);
+        assert!(engine.lanes.iter().map(|l| l.name.as_str()).eq(["B"]));
+    }
+
+    #[test]
+    fn after_a_restart_of_the_audio_service_everything_begins_anew() {
+        let mut engine = engine("service");
+        engine.listen_to_system();
+        engine.listeners.push(Listener::device(X));
+        engine.add_device(X, "X");
+        engine.add_device(Y, "Y");
+        engine.add_lane("A", "X", None);
+        engine.add_lane("B", "Y", None);
+        let _x = engine.pump("X");
+        engine.wait_for_block();
+        // Buffer sizes belong to the connection with the service, so they have to be set again.
+        engine.tried.push(Tried { object: X, setting: Setting::Buffer(64), rate: 48_000.0 });
+        engine.problems.insert("setting", Problem::default());
+        engine.watch.failed(Y, "error -1");
+
+        engine.service_restarted();
+        assert!(engine.devices.is_empty() && engine.lanes.is_empty());
+        assert!(engine.listeners.is_empty() && engine.system_listener.is_some());
+        assert!(engine.tried.is_empty() && !engine.problems.contains_key("setting"));
+        assert_eq!(engine.watch.waits(Y, "Y"), Some(Reason::Starting));
+        // Without a device nothing happens either.
+        engine.service_restarted();
+        assert!(engine.system_listener.is_some());
+    }
+
+    #[test]
+    fn each_plugin_has_its_own_error() {
+        let mut engine = engine("unsaved");
+        let id = PluginId::parse("aufx/dely/appl").unwrap(); // Part of macOS.
+        let (a, b): (SlotKey, SlotKey) = (("A".into(), 0), ("B".into(), 0));
+        for key in [&a, &b] {
+            // As if its window had been open and something had changed.
+            assert_eq!(engine.load(key, id), Err(Reason::PluginLoading), "it needs a moment");
+            engine.plugins.get_mut(key).unwrap().saved = Some(Vec::new());
+        }
+        // A folder in the place of the file.
+        let blocked = engine.home.plugin_state("A", 0);
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        assert!(!engine.save(&a));
+        assert!(engine.save(&b), "{:?}", engine.unsaved);
+        assert_eq!(engine.problems().count(), 1, "the other plugin hides the error");
+        assert!(engine.unsaved.contains_key(&a));
+        std::fs::remove_dir_all(&blocked).unwrap();
+        assert!(engine.save(&a));
+        assert_eq!(engine.problems().count(), 0);
+
+        // Neither plugin is in the configuration, so nobody needs to hear of its settings.
+        engine.unsaved.insert(a, Problem::default());
+        engine.update_plugins();
+        assert!(engine.problems().count() == 0 && engine.plugins.is_empty());
+        std::fs::remove_dir_all(engine.home.path()).unwrap();
     }
 }

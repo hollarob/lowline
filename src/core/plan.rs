@@ -22,6 +22,15 @@ pub struct DeviceInfo {
     pub problem: Option<String>,
 }
 
+impl DeviceInfo {
+    /// The possible buffer size next to a wanted one. Not `clamp`, which ends the program if a driver
+    /// reports a minimum above its maximum; then the minimum counts.
+    pub fn nearest_buffer(&self, frames: u32) -> u32 {
+        let (low, high) = self.buffer_range;
+        frames.min(high.max(1)).max(low)
+    }
+}
+
 /// Everything a device's callback depends on. If any of it changes, the callback is set up anew.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceSpec {
@@ -337,7 +346,7 @@ pub fn settings(config: &Config, devices: &[DeviceInfo], tried: &[Tried]) -> Vec
         });
         let Some(info) = find(wanted, devices).filter(|_| used) else { continue };
         let rate = wanted.sample_rate.filter(|r| *r != info.rate && info.rates.contains(r));
-        let buffer = wanted.buffer.map(|b| b.clamp(info.buffer_range.0, info.buffer_range.1.max(1)));
+        let buffer = wanted.buffer.map(|b| info.nearest_buffer(b));
         let buffer = buffer.filter(|b| *b != info.buffer);
         for setting in rate.map(Setting::Rate).into_iter().chain(buffer.map(Setting::Buffer)) {
             if !tried.iter().any(|t| t.object == info.object && t.setting == setting) {
@@ -355,12 +364,6 @@ pub struct Changes {
     pub stop_devices: Vec<String>,
     pub start_devices: Vec<DeviceSpec>,
     pub start_lanes: Vec<(String, LaneSpec)>,
-}
-
-impl Changes {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
 }
 
 pub fn changes(devices: &[DeviceSpec], lanes: &[(String, LaneSpec)], plan: &Plan) -> Changes {

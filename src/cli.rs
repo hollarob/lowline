@@ -81,7 +81,7 @@ fn check(path: PathBuf) -> Result<(), String> {
     for wanted in &config.devices {
         match find(wanted, &devices) {
             Some(device) => {
-                let asked = wanted.buffer.map(|b| b.clamp(device.buffer_range.0, device.buffer_range.1));
+                let asked = wanted.buffer.map(|b| device.nearest_buffer(b));
                 let buffer = asked.unwrap_or(device.buffer);
                 println!("device {}: {}, {} Hz, buffer {buffer}", wanted.alias, device.name, device.rate);
             }
@@ -93,8 +93,7 @@ fn check(path: PathBuf) -> Result<(), String> {
     for wanted in &config.devices {
         let Some(uid) = find(wanted, &devices).map(|d| d.uid.clone()) else { continue };
         for device in as_wanted.iter_mut().filter(|d| d.uid == uid) {
-            let (low, high) = device.buffer_range;
-            device.buffer = wanted.buffer.map_or(device.buffer, |b| b.clamp(low, high));
+            device.buffer = wanted.buffer.map_or(device.buffer, |b| device.nearest_buffer(b));
             device.rate = wanted.sample_rate.filter(|r| device.rates.contains(r)).unwrap_or(device.rate);
         }
     }

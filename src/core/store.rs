@@ -59,7 +59,10 @@ impl Home {
 
 /// Writes a file so that it is either the old or the new one, never half of it.
 /// With `keep`, the previous version stays next to it with the ending `previous`.
+/// A link stays a link, and the file behind it is written. If that is missing, nothing is.
 pub fn write(path: &Path, data: &[u8], keep: bool) -> io::Result<()> {
+    let target = if path.is_symlink() { fs::canonicalize(path)? } else { path.to_owned() };
+    let path = target.as_path();
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
@@ -157,6 +160,22 @@ mod tests {
         write(&path, b"two", true).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"two");
         assert_eq!(fs::read(path.with_extension("plist.previous")).unwrap(), b"one");
+    }
+
+    #[test]
+    fn writing_keeps_a_link() {
+        use std::os::unix::fs::symlink;
+        let home = home("link");
+        let (link, real) = (home.config(), home.path().join("dotfiles/lowline.toml"));
+        write(&real, b"one", false).unwrap();
+        symlink("dotfiles/lowline.toml", &link).unwrap();
+        write(&link, b"two", false).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(&real).unwrap(), b"two");
+        // The file is not there, for example on a disk that is not connected.
+        fs::remove_file(&real).unwrap();
+        assert!(write(&link, b"three", false).is_err());
+        assert!(link.is_symlink() && !real.exists());
     }
 
     #[test]

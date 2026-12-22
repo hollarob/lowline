@@ -28,7 +28,10 @@ use lowline::core::util::Planar;
 use lowline::mac::hal;
 use lowline::mac::permission::{self, Permission};
 use lowline::mac::stream::Stream;
-use objc2_core_audio::{AudioHardwareCreateAggregateDevice, AudioHardwareDestroyAggregateDevice};
+use objc2_core_audio::{
+    AudioHardwareCreateAggregateDevice, AudioHardwareDestroyAggregateDevice,
+    kAudioDevicePropertyDeviceIsRunningSomewhere,
+};
 use objc2_core_foundation::{CFData, CFDictionary, CFPropertyListCreateWithData};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::io::{BufRead, BufReader};
@@ -49,6 +52,12 @@ struct Loop {
 
 fn seconds(seconds: f64) {
     std::thread::sleep(Duration::from_secs_f64(seconds));
+}
+
+/// True if any program has the device running.
+fn is_in_use(object: u32) -> bool {
+    let running = hal::get::<u32>(object, kAudioDevicePropertyDeviceIsRunningSomewhere, hal::GLOBAL);
+    running.is_none_or(|r| r != 0)
 }
 
 /// What this process plays: a quiet sine or quiet noise.
@@ -373,7 +382,7 @@ fn edits(looped: &Loop, times: usize) {
     program.write(&enabled(false));
     program.wait_for("Off");
     seconds(0.5);
-    assert!(!hal::is_in_use(looped.device.object), "the device stays open although all lanes are off");
+    assert!(!is_in_use(looped.device.object), "the device stays open although all lanes are off");
     program.end();
     println!("edits: {times} quick switches of one lane, then unchanged sound; off closes the device");
 }
@@ -632,7 +641,7 @@ fn main() {
     let device = hal::devices().into_iter().find(|d| d.name == name).expect("the device is missing");
     let program = setting("LOWLINE_PROGRAM").unwrap_or(env!("CARGO_BIN_EXE_lowline").into());
     println!("program {}", Path::new(&program).display());
-    assert!(!hal::is_in_use(device.object), "another program uses the device, it could play the test");
+    assert!(!is_in_use(device.object), "another program uses the device, it could play the test");
     assert_eq!(permission::state(), Permission::Granted, "no microphone permission");
 
     let only = setting("LOWLINE_ONLY");

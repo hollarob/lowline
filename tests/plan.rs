@@ -75,7 +75,7 @@ impl World {
             self.lanes.push((name.clone(), spec.clone()));
         }
         let again = lowline::core::plan::changes(&self.devices, &self.lanes, &plan);
-        assert!(again.is_empty(), "not settled: {again:?}");
+        assert_eq!(again, Changes::default(), "not settled");
         (plan, changes)
     }
 
@@ -94,7 +94,7 @@ fn wanted<'p>(plan: &'p Plan, lane: &str) -> &'p Wanted {
 fn a_missing_device_is_waited_for() {
     let mut world = World::default();
     let (plan, changes) = world.reconcile(CONFIG, &[extra_device(9)]);
-    assert!(changes.is_empty(), "nothing is opened");
+    assert_eq!(changes, Changes::default(), "nothing is opened");
     assert_eq!(*wanted(&plan, "A"), Wanted::Waiting(Reason::NotConnected("Interface".into())));
 
     let (plan, _) = world.reconcile(CONFIG, &[main_device(1)]);
@@ -211,7 +211,7 @@ fn a_reload_touches_only_what_changed() {
     assert_eq!(world.running(), ["Chain", "Keep", "Move", "New"]);
     // The same file once more changes nothing.
     let (_, changes) = world.reconcile(&after, &present);
-    assert!(changes.is_empty(), "{changes:?}");
+    assert_eq!(changes, Changes::default());
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn a_change_of_bypass_or_name_only() {
     world.reconcile(&with_plugin, &[main_device(1)]);
     // Bypass is a switch in the running lane.
     let (_, changes) = world.reconcile(&format!("{with_plugin}bypass = true"), &[main_device(1)]);
-    assert!(changes.is_empty());
+    assert_eq!(changes, Changes::default());
 }
 
 #[test]
@@ -270,6 +270,11 @@ fn settings_are_tried_once_and_only_where_needed() {
     // Raised to what the device can do.
     let coarse = DeviceInfo { buffer_range: (32, 512), ..main.clone() };
     assert_eq!(settings(&config, &[coarse], &[]), [tried(Setting::Buffer(32))]);
+    // A driver that reports nonsense must not end the program.
+    let twisted = DeviceInfo { buffer_range: (64, 32), ..main.clone() };
+    assert_eq!(settings(&config, &[twisted], &[]), [tried(Setting::Buffer(64))]);
+    let nothing = DeviceInfo { buffer_range: (0, 0), ..main.clone() };
+    assert_eq!(settings(&config, &[nothing], &[]), [tried(Setting::Buffer(1))]);
     // Nothing is touched while all lanes are off.
     let mut off = config.clone();
     off.lanes.iter_mut().for_each(|l| l.enabled = false);

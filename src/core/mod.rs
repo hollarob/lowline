@@ -7,3 +7,4 @@ pub mod plan;
 pub mod stats;
 pub mod store;
 pub mod util;
+pub mod watch;

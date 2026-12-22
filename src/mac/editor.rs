@@ -1,6 +1,6 @@
 //! The window of a plugin.
 
-use super::au::Instance;
+use super::au::{Instance, Unit};
 use super::{app::MainOnly, events};
 use block2::{DynBlock, RcBlock};
 use objc2::rc::{Allocated, Retained, Weak, autoreleasepool};
@@ -11,19 +11,46 @@ use objc2_audio_toolbox::*;
 use objc2_core_foundation::{CFRetained, CFString, CFURL};
 use objc2_foundation::*;
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 #[link(name = "CoreAudioKit", kind = "framework")]
 unsafe extern "C" {}
 
 /// The view of a plugin.
 pub struct PluginView {
-    view: Retained<NSView>,
+    view: ManuallyDrop<Retained<NSView>>,
     /// Newer plugins (AUv3) come with a controller. The view does not keep it alive but needs it.
-    _controller: Option<Retained<NSViewController>>,
+    controller: ManuallyDrop<Option<Retained<NSViewController>>>,
+    /// A view may still wait to be shown when its plugin is unloaded. It must go first in any case.
+    _plugin: Arc<Unit>,
+}
+
+impl Drop for PluginView {
+    fn drop(&mut self) {
+        // AppKit puts views aside until the end of the pool, so this needs one of its own. The plugin is
+        // freed after this.
+        // SAFETY: neither is used again.
+        autoreleasepool(|_| unsafe {
+            ManuallyDrop::drop(&mut self.view);
+            ManuallyDrop::drop(&mut self.controller);
+        });
+    }
 }
 
 impl PluginView {
+    /// `create` runs in a pool of its own, so that this value is all that keeps the view alive.
+    fn new(
+        plugin: Arc<Unit>,
+        controller: Option<Retained<NSViewController>>,
+        create: impl FnOnce() -> Option<Retained<NSView>>,
+    ) -> Option<Self> {
+        let view = autoreleasepool(|_| create())?;
+        let (view, controller) = (ManuallyDrop::new(view), ManuallyDrop::new(controller));
+        Some(Self { view, controller, _plugin: plugin })
+    }
+
     pub fn view(&self) -> &NSView {
         &self.view
     }
@@ -37,29 +64,32 @@ pub struct Editor {
     _plugin: PluginView,
 }
 
-/// Takes a controller from the plugin's thread to the main thread.
-struct ToMain(Option<Retained<NSViewController>>);
+/// Takes a controller from the plugin's thread to the main thread, with the plugin if it is still there.
+struct ToMain(Option<Retained<NSViewController>>, Option<Arc<Unit>>);
 
 // SAFETY: retaining is allowed on any thread; everything else happens on the main thread.
 unsafe impl Send for ToMain {}
 
 impl ToMain {
     fn into_view(self) -> Option<PluginView> {
-        self.0.map(|controller| PluginView { view: controller.view(), _controller: Some(controller) })
+        let (controller, plugin) = (self.0?, self.1?);
+        PluginView::new(plugin, Some(controller.clone()), || Some(controller.view()))
     }
 }
 
 /// Gets the plugin's own view and passes it to `done` on the main thread: at once, or later for app
 /// extensions (AUv3). None if it has no view of its own; then there is [`generic_view`].
 pub fn request_view(instance: &Instance, done: impl Fn(Option<PluginView>) + Clone + Send + 'static) {
-    if let Some(view) = cocoa_view(instance) {
-        return done(Some(PluginView { view, _controller: None }));
+    if let Some(view) = PluginView::new(instance.share(), None, || cocoa_view(instance)) {
+        return done(Some(view));
     }
     let answer = done.clone();
+    // The plugin keeps the block, and the block must not keep the plugin.
+    let plugin = Arc::downgrade(&instance.share());
     let block = RcBlock::new(move |controller: *mut NSViewController| {
         // The plugin calls this on any thread, and views belong to the main thread.
         // SAFETY: the plugin passes a view controller or null.
-        let controller = ToMain(unsafe { Retained::retain(controller) });
+        let controller = ToMain(unsafe { Retained::retain(controller) }, plugin.upgrade());
         let answer = answer.clone();
         events::on_main(move || answer(controller.into_view()));
     });
@@ -99,11 +129,10 @@ fn cocoa_view(instance: &Instance) -> Option<Retained<NSView>> {
 /// Apple's list of sliders, for plugins without a window of their own.
 pub fn generic_view(instance: &Instance) -> Option<PluginView> {
     // SAFETY: a designated initialiser that takes an Audio Unit.
-    let view: Option<Retained<NSView>> = unsafe {
+    PluginView::new(instance.share(), None, || unsafe {
         let view: Allocated<NSView> = msg_send![class!(AUGenericView), alloc];
         msg_send![view, initWithAudioUnit: instance.unit()]
-    };
-    view.map(|view| PluginView { view, _controller: None })
+    })
 }
 
 /// Whether the content of a view takes a new size. SoundID Reference says that its view can be resized,
@@ -130,7 +159,7 @@ impl Editor {
     /// `closed` is called on the main thread after the user has closed the window.
     pub fn show(plugin: PluginView, title: &str, closed: impl Fn() + Clone + Send + 'static) -> Option<Self> {
         let main = MainThreadMarker::new()?;
-        let view = &plugin.view;
+        let view = plugin.view();
         let mut style =
             NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable;
         let sizable =
@@ -159,7 +188,7 @@ impl Editor {
         // Plugins change the size of their view and expect the window to follow. Not at once: this may
         // come from the middle of the window's own layout (AUNBandEQ), and then one leads to the other
         // until the program ends.
-        let pair = (Weak::from_retained(&window), Weak::from_retained(view));
+        let pair = (Weak::from_retained(&window), Weak::from_retained(&plugin.view));
         let on_resize = RcBlock::new(move |_: NonNull<NSNotification>| {
             let pair = MainOnly(pair.clone());
             events::on_main(move || {

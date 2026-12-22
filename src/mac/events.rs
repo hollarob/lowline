@@ -1,6 +1,6 @@
 //! Everything that happens outside ends up here and is handled on the main thread.
 
-use super::app;
+use super::app::{self, App};
 use dispatch2::{DispatchQueue, DispatchTime};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -51,6 +51,12 @@ pub fn changed() {
         }
         app::with(|app| app.reconcile());
     });
+}
+
+/// The system's audio service has started again and knows nothing of this program any more. Callable
+/// from any thread, like [`changed`].
+pub fn service_restarted() {
+    on_main(|| app::with(App::service_restarted));
 }
 
 /// Calls [`changed`] whenever the configuration file is written, replaced or removed. The thread

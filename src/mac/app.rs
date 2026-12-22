@@ -14,6 +14,7 @@ use objc2_core_foundation::CFRunLoop;
 use objc2_foundation::*;
 use std::cell::RefCell;
 use std::fs::File;
+use std::io::Write;
 use std::ptr::NonNull;
 use std::time::{Duration, SystemTime};
 
@@ -32,19 +33,18 @@ pub struct App {
 }
 
 /// Gives access to the program from an event. If it is busy (a plugin may handle events while it
-/// loads), the work waits a moment.
+/// loads) or not there yet, the work waits a moment.
 pub fn with(work: impl FnOnce(&mut App) + 'static) {
     let mut work = Some(work);
-    let busy = APP.with(|app| match app.try_borrow_mut() {
-        Ok(mut app) => {
-            if let (Some(app), Some(work)) = (app.as_mut(), work.take()) {
-                work(app);
-            }
-            false
+    APP.with(|app| {
+        if let Ok(mut app) = app.try_borrow_mut()
+            && let Some(app) = app.as_mut()
+            && let Some(work) = work.take()
+        {
+            work(app);
         }
-        Err(_) => true,
     });
-    if busy && let Some(work) = work {
+    if let Some(work) = work {
         let work = MainOnly(work);
         events::on_main_after(Duration::from_millis(20), move || with(work.into_inner()));
     }
@@ -64,10 +64,34 @@ impl<T> MainOnly<T> {
     }
 }
 
+/// For the command line. That nobody reads the output any more must not end the sound.
+fn print(text: &str) {
+    let _ = std::io::stdout().write_all(text.as_bytes());
+}
+
 impl App {
     pub fn reconcile(&mut self) {
         self.engine.reconcile();
         self.show();
+    }
+
+    pub fn retry(&mut self, number: u64) {
+        if self.engine.retry.is_due(number) {
+            self.reconcile();
+        }
+    }
+
+    pub fn look(&mut self) {
+        if self.engine.look() {
+            self.show();
+        }
+    }
+
+    pub fn service_restarted(&mut self) {
+        self.engine.service_restarted();
+        self.show();
+        // Not at once: the devices come back one after the other.
+        events::changed();
     }
 
     pub fn watchdog(&mut self) {
@@ -100,9 +124,9 @@ impl App {
             });
             let mut text: String = states.collect();
             text.extend(self.engine.config_error.iter().map(|e| format!("{e}\n")));
-            text.extend(self.engine.problems.values().map(|e| format!("{e}\n")));
+            text.extend(self.engine.problems().map(|e| format!("{e}\n")));
             if text != self.shown {
-                print!("{text}");
+                print(&text);
                 self.shown = text;
             }
         }
@@ -111,13 +135,12 @@ impl App {
     /// Stops everything properly and ends the program.
     pub fn quit(&mut self) {
         if self.verbose {
-            print!("{}", self.engine.report());
+            print(&self.engine.report());
         }
         self.engine.shutdown();
         if let Err(e) = self.home.crashes().end() {
             eprintln!("{e}");
         }
-        use std::io::Write;
         let _ = std::io::stdout().flush();
         // Not `exit`: that would run the exit code of all loaded plugins, and a crash in one of them
         // would look like a crash of Lowline and start it again.
@@ -133,19 +156,22 @@ pub fn run(headless: bool, seconds: Option<f64>) -> Result<(), String> {
     let Some(lock) = home.lock()? else { return Err("Lowline is already running".into()) };
     events::watch_signals();
     let paused = home.crashes().begin(SystemTime::now()).map_err(|e| e.to_string())?;
-    let mut engine = Engine::new(home.clone(), paused);
-    engine.reconcile();
-    let tray = if headless {
-        None
-    } else {
+    let engine = Engine::new(home.clone(), paused);
+    let app =
+        App { engine, home: home.clone(), tray: None, verbose: headless, shown: String::new(), _lock: lock };
+    // Before the first plugin loads: it may handle events meanwhile, and those need the program.
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+    with(App::reconcile);
+    if !headless {
         let app = NSApplication::sharedApplication(main);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        Some(Tray::new(main, &home))
-    };
-    let mut app =
-        App { engine, home: home.clone(), tray, verbose: headless, shown: String::new(), _lock: lock };
-    app.show();
-    APP.with(|cell| *cell.borrow_mut() = Some(app));
+        // Now that the state is known, so that the icon is right from the start.
+        let tray = Tray::new(main, &home);
+        with(move |app| {
+            app.tray = Some(tray);
+            app.show();
+        });
+    }
     events::watch_config(home.path().to_path_buf(), home.config());
     let _observers = watch_system();
     if let Some(seconds) = seconds {

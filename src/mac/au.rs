@@ -92,7 +92,7 @@ struct Feed {
     copy: Planar,
 }
 
-struct Unit {
+pub(super) struct Unit {
     unit: AudioUnit,
     feed: UnsafeCell<Feed>,
 }
@@ -105,7 +105,8 @@ unsafe impl Sync for Unit {}
 impl Drop for Unit {
     fn drop(&mut self) {
         // SAFETY: the last reference is gone, so nobody renders. The control thread takes the
-        // processors back before it drops them, therefore this is the main thread.
+        // processors back before it drops them, and views are dropped there too, therefore this is the
+        // main thread.
         unsafe {
             AudioUnitUninitialize(self.unit);
             AudioComponentInstanceDispose(self.unit);
@@ -191,6 +192,11 @@ impl Instance {
 
     pub fn unit(&self) -> AudioUnit {
         self.unit.unit
+    }
+
+    /// Keeps the plugin alive for what needs it, such as its view.
+    pub(super) fn share(&self) -> Arc<Unit> {
+        self.unit.clone()
     }
 
     fn set<T>(&self, what: &str, property: u32, scope: u32, value: &T) -> Result<(), String> {

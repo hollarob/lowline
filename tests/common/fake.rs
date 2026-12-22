@@ -12,7 +12,7 @@ use objc2_audio_toolbox::*;
 use objc2_core_audio_types::*;
 use objc2_core_foundation::CFString;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
 
@@ -34,6 +34,8 @@ pub const EXTENSION_WITHOUT_VIEW: [u8; 4] = *b"ext0";
 thread_local! {
     /// The controller that was sent last.
     pub static CONTROLLER: RefCell<Option<Weak<NSViewController>>> = const { RefCell::new(None) };
+    /// Set when an extension is freed: whether that controller was still there.
+    pub static FREED_WITH_VIEW: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 const CHANNELS: usize = 2;
@@ -95,7 +97,11 @@ unsafe extern "C-unwind" fn open(_: NonNull<c_void>, _: AudioComponentInstance) 
 
 unsafe extern "C-unwind" fn close(this: NonNull<c_void>) -> i32 {
     // SAFETY: comes from `make`, and nobody uses it after this.
-    drop(unsafe { Box::from_raw(this.cast::<Fake>().as_ptr()) });
+    let this = unsafe { Box::from_raw(this.cast::<Fake>().as_ptr()) };
+    if this.kind == EXTENSION {
+        let there = CONTROLLER.with(|c| c.borrow().as_ref().is_some_and(|c| c.load().is_some()));
+        FREED_WITH_VIEW.set(Some(there));
+    }
     0
 }
 

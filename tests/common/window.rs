@@ -95,6 +95,42 @@ pub fn window(plugin: &Instance, resize: bool) -> bool {
     own
 }
 
+/// A lane may be switched off after a click on its plugin and before the window opens. The view must be
+/// gone before the plugin is freed, wherever it is by then. Without a window.
+pub fn view_goes_first(open: impl Fn() -> Instance) {
+    let is_freed = || fake::FREED_WITH_VIEW.get().is_some();
+    let ask = |plugin: &Instance| {
+        fake::FREED_WITH_VIEW.set(None);
+        VIEW.with(|v| v.borrow_mut().take());
+        autoreleasepool(|_| request_view(plugin, |view| VIEW.with(|v| *v.borrow_mut() = Some(view))));
+    };
+    let answer = || {
+        (0..200).find_map(|_| {
+            run_loop(0.01);
+            VIEW.with(|v| v.borrow_mut().take())
+        })
+    };
+
+    // The view waits somewhere.
+    let plugin = open();
+    ask(&plugin);
+    let view = answer().expect("no answer").expect("no view");
+    drop(plugin);
+    assert!(!is_freed(), "the plugin is freed before its view");
+    drop(view);
+    assert_eq!(fake::FREED_WITH_VIEW.get(), Some(false));
+
+    // The controller is still on its way from the thread of the plugin.
+    let plugin = open();
+    ask(&plugin);
+    drop(plugin);
+    drop(answer().expect("no answer"));
+    run_loop(0.1);
+    let controller = fake::CONTROLLER.with(|c| c.borrow_mut().take()).unwrap();
+    assert!(controller.load().is_none(), "the view controller is never freed");
+    assert!(is_freed(), "the plugin is never freed");
+}
+
 fn fits(window: &NSWindow, view: &NSView) {
     let (view, content) = (view.frame().size, window.contentRectForFrameRect(window.frame()).size);
     let same = (view.width - content.width).abs() <= 1.0 && (view.height - content.height).abs() <= 1.0;

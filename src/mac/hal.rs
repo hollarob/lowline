@@ -196,11 +196,6 @@ pub fn apply(object: u32, setting: &Setting) -> Result<(), String> {
     }
 }
 
-/// True if any program has the device running.
-pub fn is_in_use(object: u32) -> bool {
-    get::<u32>(object, kAudioDevicePropertyDeviceIsRunningSomewhere, GLOBAL).is_none_or(|r| r != 0)
-}
-
 /// Lets the Mac sleep although this program has audio devices running.
 pub fn allow_sleep() -> Result<(), String> {
     set(SYSTEM, kAudioHardwarePropertySleepingIsAllowed, GLOBAL, 1u32)
@@ -244,7 +239,7 @@ pub fn use_streams(object: u32, scope: u32, id: AudioDeviceIOProcID, channels: &
     let _ = code; // See above: refusing is allowed.
 }
 
-/// A property listener that calls [`super::events::changed`]. Ends when dropped.
+/// A property listener that calls the functions in [`super::events`]. Ends when dropped.
 pub struct Listener {
     object: u32,
     addresses: Vec<AudioObjectPropertyAddress>,
@@ -252,11 +247,17 @@ pub struct Listener {
 
 unsafe extern "C-unwind" fn on_change(
     _object: u32,
-    _count: u32,
-    _addresses: NonNull<AudioObjectPropertyAddress>,
+    count: u32,
+    addresses: NonNull<AudioObjectPropertyAddress>,
     _context: *mut c_void,
 ) -> i32 {
-    super::events::changed();
+    // SAFETY: CoreAudio passes `count` addresses.
+    let addresses = unsafe { std::slice::from_raw_parts(addresses.as_ptr(), count as usize) };
+    if addresses.iter().any(|a| a.mSelector == kAudioHardwarePropertyServiceRestarted) {
+        super::events::service_restarted();
+    } else {
+        super::events::changed();
+    }
     0
 }
 

@@ -6,7 +6,7 @@
 mod common;
 
 use common::host::*;
-use common::window::{has_window_server, window};
+use common::window::{has_window_server, view_goes_first, window};
 use common::{fake, sine};
 use lowline::core::config::PluginId;
 use lowline::core::link::Side;
@@ -63,6 +63,7 @@ fn main() {
         ("allocations", rendering_does_not_allocate),
     ];
     if has_window_server() {
+        tests.push(("late_view", || view_goes_first(|| open(fake::register(fake::EXTENSION)))));
         tests.push(("editor", windows));
     }
     run(&tests);
