@@ -866,7 +866,7 @@ impl Engine {
         channels: usize,
         rate: f64,
     ) -> Option<Arc<Filter>> {
-        let bytes = std::fs::read(self.home.plugin_filter(&key.0, key.1)).ok()?;
+        let bytes = std::fs::read(self.home.plugin_filter(&key.0, key.1, rate)).ok()?;
         let filter = Filter::from_bytes(&bytes)?;
         let fits = filter.fingerprint == fingerprint && filter.channels == channels && filter.rate == rate;
         fits.then(|| Arc::new(filter))
@@ -934,7 +934,7 @@ impl Engine {
         let Some(wanted) = lane.spec.plugins.get(key.1).cloned() else { return false };
         let Some(device) = self.devices.iter().find(|d| d.spec.uid == lane.spec.clock) else { return false };
         let (lane, rate, frames) = (lane.id, device.spec.rate, device.spec.buffer as usize);
-        let (channels, path) = (wanted.channels_in, self.home.plugin_filter(&key.0, key.1));
+        let channels = wanted.channels_in;
 
         let Some(plugin) = self.plugins.get_mut(key) else { return false };
         let is_idle = plugin.saved.is_none() && !plugin.opening && !plugin.has_editor();
@@ -949,11 +949,17 @@ impl Engine {
                     filter.fingerprint = fingerprint;
                     let title = "The filter is not saved";
                     let text = "It is measured again at the next start. Check the free space on the disk.";
+                    let path = self.home.plugin_filter(&key.0, key.1, filter.rate);
                     match store::write(&path, &filter.to_bytes(), false) {
                         Ok(()) => self.problems.remove("filter"),
                         Err(e) => self.problems.insert("filter", Problem::new(title, text, e.to_string())),
                     };
-                    if let Some(freeze) = self.plugins.get_mut(key).and_then(|p| p.freeze.as_mut()) {
+                    // The device may have changed its sample rate since the measurement began. Then the filter
+                    // is for the next time, and the one for the new rate is measured now.
+                    if filter.rate == rate
+                        && filter.channels == channels
+                        && let Some(freeze) = self.plugins.get_mut(key).and_then(|p| p.freeze.as_mut())
+                    {
                         freeze.filter = Some(Arc::new(filter));
                     }
                 }
@@ -1203,10 +1209,14 @@ mod tests {
 
     impl Engine {
         fn add_device(&mut self, object: u32, name: &str) {
-            let spec = DeviceSpec { object, ..spec(name) };
+            self.add_device_with(object, name, 48_000.0, 64);
+        }
+
+        fn add_device_with(&mut self, object: u32, name: &str, rate: f64, buffer: u32) {
+            let spec = DeviceSpec { object, rate, buffer, ..spec(name) };
             let stream = Stream::new(&spec);
             self.infos.retain(|i| i.object != object);
-            self.infos.push(info(object, name));
+            self.infos.push(DeviceInfo { rate, buffer, ..info(object, name) });
             self.watch.started(object);
             self.devices.push(RunningDevice { spec, stream, started: Instant::now() });
         }
@@ -1406,11 +1416,29 @@ mod tests {
             }
         }
 
+        /// The rate of the filter that plays.
+        fn filter_rate(&self) -> Option<f64> {
+            let freeze = self.plugin().freeze.as_ref()?;
+            freeze.filter.as_ref().filter(|_| self.plays_filter()).map(|f| f.rate)
+        }
+
+        /// As when somebody changes the settings of the device: the lane stops, the device starts anew.
+        fn change_device(&mut self, pump: Pump, rate: f64, buffer: u32) -> Pump {
+            self.stop_lane_of("A");
+            drop(pump);
+            self.stop_device("X");
+            self.add_device_with(X, "X", rate, buffer);
+            let pump = self.pump("X");
+            self.start_with_plugin();
+            pump
+        }
+
         /// As a lane is started by a look at the plan.
         fn start_with_plugin(&mut self) {
+            let rate = self.devices.iter().find(|d| d.spec.uid == "X").unwrap().spec.rate;
             let wanted = PluginSpec { id: self.frozen, channels_in: 2, channels_out: 2 };
             let begin = Instant::now();
-            while let Err(reason) = self.load(&("A".into(), 0), &wanted, 48_000.0) {
+            while let Err(reason) = self.load(&("A".into(), 0), &wanted, rate) {
                 assert!(
                     reason == Reason::PluginLoading && begin.elapsed() < Duration::from_secs(20),
                     "{reason}"
@@ -1438,7 +1466,7 @@ mod tests {
         engine.frozen = LOWPASS;
         engine.add_device(X, "X");
         let _x = engine.pump("X");
-        let (state, file) = (engine.home.plugin_state("A", 0), engine.home.plugin_filter("A", 0));
+        let (state, file) = (engine.home.plugin_state("A", 0), engine.home.plugin_filter("A", 0, 48_000.0));
         engine.start_with_plugin();
         assert!(!engine.plays_filter(), "nothing is known about it yet");
         engine.tend_until("the filter plays alone", |e| e.is_frozen() && e.plays_filter());
@@ -1497,6 +1525,57 @@ mod tests {
     }
 
     #[test]
+    fn the_filter_follows_the_settings_of_the_device() {
+        let mut engine = engine("settings");
+        engine.frozen = LOWPASS;
+        engine.add_device(X, "X");
+        let pump = engine.pump("X");
+        engine.start_with_plugin();
+        // The sample rate changes in the middle of the measurement.
+        engine.tend_until("it measures", |e| e.plugin().freeze.as_ref().unwrap().measuring.is_some());
+        let pump = engine.change_device(pump, 96_000.0, 64);
+        assert!(!engine.plays_filter());
+        engine.tend_until("the filter plays", |e| e.is_frozen() && e.plays_filter());
+        assert_eq!(engine.filter_rate(), Some(96_000.0), "a filter of another sample rate plays");
+
+        // Both are known now, so the plugin is not needed for either.
+        let pump = engine.change_device(pump, 48_000.0, 64);
+        assert!(engine.is_frozen());
+        assert_eq!(engine.filter_rate(), Some(48_000.0));
+        let pump = engine.change_device(pump, 96_000.0, 64);
+        assert!(engine.is_frozen());
+        assert_eq!(engine.filter_rate(), Some(96_000.0));
+
+        // The buffer does not matter to the filter.
+        let pump = engine.change_device(pump, 96_000.0, 512);
+        assert!(engine.is_frozen());
+        assert_eq!(engine.filter_rate(), Some(96_000.0));
+
+        // A sample rate that is new, while the filter plays alone.
+        let pump = engine.change_device(pump, 44_100.0, 16);
+        assert!(!engine.plays_filter(), "the plugin plays until its filter is known");
+        engine.tend_until("the filter plays", |e| e.is_frozen() && e.plays_filter());
+        assert_eq!(engine.filter_rate(), Some(44_100.0));
+
+        // With the window open the plugin goes on playing at the new rate, and its filter follows after that.
+        let (key, ticket) = (("A".to_string(), 0), engine.plugin().ticket);
+        engine.plugins.get_mut(&key).unwrap().loading = Loading::Pending;
+        engine.open_plugin(&key, LOWPASS, ticket);
+        engine.plugins.get_mut(&key).unwrap().opening = true;
+        engine.tend_until("the plugin plays", |e| {
+            e.plugin().freeze.as_ref().is_some_and(|f| !f.plays_filter && !f.in_flight)
+        });
+        let _pump = engine.change_device(pump, 48_000.0, 32);
+        assert!(!engine.plays_filter() && matches!(engine.plugin().loading, Loading::Ready { .. }));
+        engine.plugins.get_mut(&key).unwrap().opening = false;
+        engine.editor_closed(&key);
+        engine.tend_until("the filter plays", |e| e.is_frozen() && e.plays_filter());
+        assert_eq!(engine.filter_rate(), Some(48_000.0));
+        assert_eq!(engine.lanes[0].stats.plugin_errors.load(Relaxed), 0);
+        std::fs::remove_dir_all(engine.home.path()).unwrap();
+    }
+
+    #[test]
     fn a_plugin_that_is_no_filter_runs_itself() {
         let mut engine = engine("refuse");
         engine.frozen = PluginId::parse("aufx/dcmp/appl").unwrap(); // A compressor.
@@ -1505,7 +1584,7 @@ mod tests {
         engine.start_with_plugin();
         engine.tend_until("it gives up", |e| e.plugin().freeze.as_ref().unwrap().refused.is_some());
         assert!(!engine.plays_filter() && matches!(engine.plugin().loading, Loading::Ready { .. }));
-        assert!(!engine.home.plugin_filter("A", 0).exists());
+        assert!(!engine.home.plugin_filter("A", 0, 48_000.0).exists());
         std::fs::remove_dir_all(engine.home.path()).ok();
     }
 }

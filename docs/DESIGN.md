@@ -135,7 +135,7 @@ listeners and settings begin anew. That is tested with simulated devices only. L
   - The filter is measured with clicks by two more copies of the plugin on a thread of its own, while the plugin plays.
     Both must agree within -80 dB, with quiet and with loud noise, because a copy may have read its settings wrongly. After three
     failures the plugin runs itself, and the menu says so.
-  - The filter lies next to the settings (`<lane>-<slot>.filter`) and counts only for the same settings, version of the
+  - The filter lies next to the settings (`<lane>-<slot>.<sample rate>.filter`) and counts only for the same settings, version of the
     plugin and sample rate. Then a lane starts without loading the plugin. If the plugin is not installed, the
     lane is silent all the same.
   - For its window the plugin is loaded and plays itself, so that changes are heard at once. After it closes, the

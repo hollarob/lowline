@@ -37,9 +37,9 @@ impl Home {
         self.0.join("plugins").join(format!("{lane}-{}.plist", slot + 1))
     }
 
-    /// The filter that was measured from a plugin.
-    pub fn plugin_filter(&self, lane: &str, slot: usize) -> PathBuf {
-        self.plugin_state(lane, slot).with_extension("filter")
+    /// The filter that was measured from a plugin, one for each sample rate.
+    pub fn plugin_filter(&self, lane: &str, slot: usize, rate: f64) -> PathBuf {
+        self.plugin_state(lane, slot).with_extension(format!("{rate:.0}.filter"))
     }
 
     /// The lock that keeps a second copy from running. Held as long as the file is open.
