@@ -11,7 +11,7 @@ use std::sync::Arc;
 const PART: usize = 512;
 const BINS: usize = PART + 1;
 const LANES: usize = 16;
-const MAGIC: &[u8; 8] = b"lowfilt1";
+const MAGIC: &[u8; 8] = b"lowfilt2";
 
 /// What a click on one input channel does to one output channel.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +19,11 @@ pub struct Path {
     pub from: usize,
     pub to: usize,
     pub taps: Vec<f32>,
+}
+
+/// FNV-1a.
+pub fn checksum(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,11 +50,17 @@ impl Filter {
         let places = self.paths.iter().flat_map(|p| [p.from, p.to, p.taps.len()].map(|n| n as u64));
         bytes.extend(facts.into_iter().chain(sizes).chain(places).flat_map(u64::to_le_bytes));
         bytes.extend(self.paths.iter().flat_map(|p| &p.taps).flat_map(|x| x.to_le_bytes()));
+        bytes.extend(checksum(bytes.iter().copied()).to_le_bytes());
         bytes
     }
 
     /// None if this is not a complete and sensible filter.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        // Damage could be heard at full level.
+        let (bytes, sum) = bytes.split_last_chunk::<8>()?;
+        if checksum(bytes.iter().copied()) != u64::from_le_bytes(*sum) {
+            return None;
+        }
         let mut rest = bytes.strip_prefix(MAGIC)?;
         let mut number = || {
             let (first, others) = rest.split_first_chunk::<8>()?;

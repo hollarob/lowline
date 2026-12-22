@@ -137,10 +137,12 @@ listeners and settings begin anew. That is tested with simulated devices only. L
     may read its settings wrongly. After three failures the plugin runs itself, and the menu says so.
   - It is a process of its own because SoundID does not work well with several instances in one process: tasks of its own fail
     ("CoreWorkerThread: task execution failed"), and once in six runs its constructor waited forever and with it the menu.
-    A helper that hangs for a minute is ended. Its memory (about 100 MB) goes with it. It ends too when the window
-    opens, so that no two processes load SoundID at the same time.
+    A helper that hangs for a minute is ended. Its memory (about 100 MB) goes with it.
+  - No two processes load SoundID at the same time: one filter is measured at a time, and none while a window is open or
+    opens. A helper that is not needed any more is not killed, because SoundID writes settings that all its hosts share while it
+    loads. A pipe closes, also if Lowline crashes, and the helper ends itself as soon as it has loaded.
   - There is one file for each sample rate of the device, next to the settings (`<lane>-<slot>.<sample rate>.filter`).
-    It counts only for the same settings and version of the plugin. Each helper measures all rates, first the
+    It counts only for the same settings and version of the plugin, as the helper has read them, and has a checksum. Each helper measures all rates, first the
     one that plays. So a lane starts, and a device changes its sample rate or buffer, without loading the plugin.
     If the plugin is not installed, the lane is silent all the same.
   - That also saves the disk: SoundID writes 11 MB whenever it is loaded with its settings (it rewrites its `cfg.json` five

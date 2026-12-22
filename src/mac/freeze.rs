@@ -2,19 +2,20 @@
 //! filter is measured, and played without it. The measurement happens in a process of its own: with
 //! several instances in one process, SoundID sometimes waits forever while it loads.
 
-use super::au::{Format, Instance};
+use super::au::{self, Format, Instance};
 use crate::core::config::PluginId;
-use crate::core::filter::Filter;
+use crate::core::filter::{Filter, checksum};
 use crate::core::measure::{self, LIMIT};
 use crate::core::store;
 use crate::core::swap::SwapHandle;
 use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::channel;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SOUNDID: PluginId =
     PluginId([u32::from_be_bytes(*b"aufx"), u32::from_be_bytes(*b"PSTj"), u32::from_be_bytes(*b"SoWp")]);
@@ -24,6 +25,8 @@ const WAIT: f64 = 0.2;
 const TRIES: u32 = 3;
 /// A helper that takes longer hangs. It usually needs less than 10 seconds.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// A helper that is not needed any more finishes loading first, which takes 2 seconds at most.
+const FAREWELL: Duration = Duration::from_secs(4);
 
 /// Tells the helper what to do.
 const JOB: &str = "LOWLINE_MEASURE";
@@ -77,10 +80,9 @@ impl Freeze {
     }
 }
 
-/// Tells settings, versions of the plugin and formats apart (FNV-1a).
+/// Tells settings and versions of the plugin apart.
 pub fn fingerprint(state: &[u8], version: &str) -> u64 {
-    let bytes = version.bytes().chain([0]).chain(state.iter().copied());
-    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
+    checksum(version.bytes().chain([0]).chain(state.iter().copied()))
 }
 
 /// An instance of SoundID leaves some 100 MB of freed memory that the allocator keeps for later.
@@ -126,9 +128,11 @@ impl Measuring {
         rates: Vec<f64>,
     ) -> Result<Self, String> {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
-        let name = format!("lowline-measure-{}-{}", std::process::id(), NUMBER.fetch_add(1, Relaxed));
+        // Never the folder of an earlier Lowline that has crashed: its results would count.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let name = format!("lowline-measure-{}-{now}-{}", std::process::id(), NUMBER.fetch_add(1, Relaxed));
         let folder = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        std::fs::create_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let helper = spawn(id, &state, channels, &rates, &folder.join("1"));
         let helper = helper.inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&folder); // The error that matters is the one before.
@@ -155,7 +159,10 @@ impl Measuring {
             if error > LIMIT {
                 return Progress::Failed(format!("two measurements differ ({error:.0} dB)"));
             }
-            return Progress::Filter(Filter { fingerprint: self.fingerprint, ..one });
+            if [one.fingerprint, other.fingerprint] != [self.fingerprint; 2] {
+                return Progress::Failed("its settings have changed meanwhile".into());
+            }
+            return Progress::Filter(one);
         }
         match ended {
             None if self.begin.elapsed() < PATIENCE => Progress::Busy,
@@ -179,7 +186,14 @@ impl Measuring {
 
 impl Drop for Measuring {
     fn drop(&mut self) {
-        // Both fail only if it has ended already.
+        // SoundID writes settings that all its hosts share while it loads. So the helper ends itself after that,
+        // when this pipe closes, and nothing loads SoundID before it is gone.
+        drop(self.helper.stdin.take());
+        let end = Instant::now() + if self.begin.elapsed() < PATIENCE { FAREWELL } else { Duration::ZERO };
+        while matches!(self.helper.try_wait(), Ok(None)) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Only for one that hangs. Both fail if it has ended already.
         let _ = self.helper.kill();
         let _ = self.helper.wait();
         if let Err(e) = std::fs::remove_dir_all(&self.folder) {
@@ -199,13 +213,30 @@ fn spawn(id: PluginId, state: &Path, channels: usize, rates: &[f64], folder: &Pa
     let job = format!("{id}\n{state}\n{channels}\n{folder}\n{}", rates.join(" "));
     let mut command = Command::new(program);
     // SoundID prints a lot. The helper leaves its own errors in a file.
-    command.args(HELPER).env(JOB, job).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.args(HELPER).env(JOB, job).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
     command.spawn().map_err(|e| e.to_string())
+}
+
+/// The plugin has read and written all its settings.
+static LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Ends the helper when Lowline does not need it any more or is gone: then the pipe closes.
+fn end_with_parent() {
+    std::thread::spawn(|| {
+        let _ = std::io::stdin().read(&mut [0]); // Nothing is ever sent.
+        let end = Instant::now() + PATIENCE;
+        while !LOADED.load(Relaxed) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // SAFETY: a plain call. It skips what the plugin would do at the end, on another thread than its own.
+        unsafe { libc::_exit(1) };
+    });
 }
 
 /// What the helper does.
 pub fn help() -> Result<(), String> {
     let job = std::env::var(JOB).map_err(|_| "Lowline starts this itself")?;
+    end_with_parent();
     let [id, state, channels, folder, rates] = job.split('\n').collect::<Vec<_>>()[..] else {
         return Err("not a job".into());
     };
@@ -224,20 +255,27 @@ fn measure_all(id: &str, state: &Path, channels: &str, folder: &Path, rates: &st
     let done = move |result| {
         let _ = send.send(result); // Nobody waits for a plugin that answers late.
     };
-    Instance::open(PluginId::parse(id).ok_or("not a plugin")?, Box::new(done));
+    let id = PluginId::parse(id).ok_or("not a plugin")?;
+    Instance::open(id, Box::new(done));
     let mut instance = receive.try_recv().map_err(|_| "it does not load at once")??;
-    match std::fs::read(state) {
-        Ok(state) => instance.set_state(&state)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // Its window was never open.
+    let state = match std::fs::read(state) {
+        Ok(state) => {
+            instance.set_state(&state)?;
+            state
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![], // Its window was never open.
         Err(e) => return Err(format!("its settings: {e}")),
-    }
+    };
+    // Of what was really used: the file may have changed since Lowline looked.
+    let fingerprint = fingerprint(&state, &au::find(id).ok_or("it is not installed")?.version);
     run_events(2.0 * WAIT);
+    LOADED.store(true, Relaxed);
     for (index, rate) in rates.split(' ').enumerate() {
         let rate = rate.parse().map_err(|_| "not a sample rate")?;
         match measure_one(&mut instance, channels, rate) {
             Ok(filter) => {
-                let path = file(folder, rate);
-                store::write(&path, &filter.to_bytes(), false).map_err(|e| e.to_string())?;
+                let filter = Filter { fingerprint, ..filter };
+                store::write(&file(folder, rate), &filter.to_bytes(), false).map_err(|e| e.to_string())?;
             }
             Err(why) if index == 0 => return Err(why),
             Err(why) => eprintln!("no filter at {rate} Hz: {why}"),
@@ -294,17 +332,19 @@ mod tests {
 
     fn start(id: &str) -> Measuring {
         let id = PluginId::parse(id).unwrap();
-        Measuring::start(id, "/nowhere".into(), 7, 2, vec![48_000.0, 44_100.0]).unwrap()
+        let version = au::find(id).map_or(String::new(), |info| info.version);
+        let fingerprint = fingerprint(&[], &version);
+        Measuring::start(id, "/nowhere".into(), fingerprint, 2, vec![48_000.0, 44_100.0]).unwrap()
     }
 
     #[test]
     fn a_helper_measures_all_rates() {
         let measuring = start("aufx/lpas/appl");
-        let folder = measuring.folder.clone();
+        let (folder, fingerprint) = (measuring.folder.clone(), measuring.fingerprint);
         let (filters, result) = finish(measuring);
         assert_eq!(result, Ok(()));
         assert_eq!(filters.iter().map(|f| f.rate).collect::<Vec<_>>(), [48_000.0, 44_100.0]);
-        assert!(filters.iter().all(|f| f.fingerprint == 7 && f.paths.len() == 2));
+        assert!(filters.iter().all(|f| f.fingerprint == fingerprint && f.paths.len() == 2));
         assert!(!folder.exists());
     }
 
@@ -313,6 +353,32 @@ mod tests {
         let why = |id| finish(start(id)).1.unwrap_err();
         assert!(why("aufx/dcmp/appl").contains("more than a filter"));
         assert!(why("aufx/none/none").contains("not installed"));
+    }
+
+    #[test]
+    fn a_filter_of_other_settings_is_refused() {
+        let mut measuring = start("aufx/lpas/appl");
+        measuring.fingerprint += 1;
+        let (filters, result) = finish(measuring);
+        assert!(filters.is_empty() && result.unwrap_err().contains("changed"));
+    }
+
+    #[test]
+    fn a_helper_ends_itself_when_it_is_not_needed() {
+        for loads in [true, false] {
+            let mut measuring = start("aufx/lpas/appl");
+            if !loads {
+                while !file(&measuring.folder.join("1"), 48_000.0).exists() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            // As if Lowline were gone.
+            drop(measuring.helper.stdin.take());
+            let begin = Instant::now();
+            let status = measuring.helper.wait().unwrap();
+            assert_eq!(status.code(), Some(1), "it has not ended itself: {status}");
+            assert!(begin.elapsed() < FAREWELL);
+        }
     }
 
     #[test]

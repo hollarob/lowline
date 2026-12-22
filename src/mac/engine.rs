@@ -661,8 +661,10 @@ impl Engine {
             self.open_plugin(key, id, ticket);
         }
         let Some(plugin) = self.plugins.get(key) else { return Err(Reason::PluginLoading) };
-        if plugin.filter().is_some() {
-            // Also while the plugin is loaded again for its window, or if that fails.
+        // Also while the plugin is loaded again for its window, or if that fails. Until it takes over, the
+        // running lane goes on with the filter.
+        let goes_on = plugin.freeze.as_ref().is_some_and(|f| f.plays_filter && f.filter.is_some());
+        if plugin.filter().is_some() || goes_on {
             return Ok(());
         }
         let settled = plugin.loaded.elapsed() >= SETTLE;
@@ -673,10 +675,22 @@ impl Engine {
         }
     }
 
+    /// SoundID sometimes reads its settings wrongly if two processes load it at the same time, or while
+    /// the user changes them in the window.
+    fn stop_measuring(&mut self) {
+        self.plugins.values_mut().filter_map(|p| p.freeze.as_mut()).for_each(|f| f.measuring = None);
+    }
+
+    fn may_measure(&self) -> bool {
+        self.plugins.values().filter(|p| p.freeze.is_some()).all(|p| {
+            let is_loading = matches!(p.loading, Loading::Pending) || p.opening || p.has_editor();
+            !is_loading && p.freeze.as_ref().is_none_or(|f| f.measuring.is_none())
+        })
+    }
+
     fn open_plugin(&mut self, key: &SlotKey, id: PluginId, ticket: u64) {
         if id == self.frozen {
-            // It sometimes reads its settings wrongly if two processes load it at the same time.
-            self.plugins.values_mut().filter_map(|p| p.freeze.as_mut()).for_each(|f| f.measuring = None);
+            self.stop_measuring();
         }
         // The usual plugins answer before `open` returns, others on another thread.
         let answer = Arc::new(std::sync::Mutex::new((None, true)));
@@ -745,6 +759,9 @@ impl Engine {
     }
 
     pub fn open_editor(&mut self, key: &SlotKey) {
+        if self.plugins.get(key).is_some_and(|p| p.freeze.is_some()) {
+            self.stop_measuring();
+        }
         let Some(plugin) = self.plugins.get_mut(key) else { return };
         if let Loading::Frozen { .. } = plugin.loading {
             // The filter goes on until the plugin is ready to take over.
@@ -882,7 +899,8 @@ impl Engine {
 
     /// Before a lane starts: its plugin need not be loaded if the filter is known.
     fn find_filter(&mut self, key: &SlotKey, wanted: &PluginSpec, rate: f64) {
-        let fits = |f: &Filter| f.rate == rate && f.channels == wanted.channels_in;
+        let channels = [wanted.channels_in, wanted.channels_out];
+        let fits = |f: &Filter| f.rate == rate && channels == [f.channels; 2];
         if let Some(plugin) = self.plugins.get_mut(key)
             && let Some(freeze) = &mut plugin.freeze
         {
@@ -940,7 +958,14 @@ impl Engine {
 
     /// True if it has to be looked at again.
     fn tend_one(&mut self, key: &SlotKey) -> bool {
-        let Some(lane) = self.lanes.iter().find(|l| l.name == key.0) else { return false };
+        let may_measure = self.may_measure();
+        let Some(lane) = self.lanes.iter().find(|l| l.name == key.0) else {
+            // Nobody would look after the helper. It begins again with the lane.
+            if let Some(freeze) = self.plugins.get_mut(key).and_then(|p| p.freeze.as_mut()) {
+                freeze.measuring = None;
+            }
+            return false;
+        };
         let Some(wanted) = lane.spec.plugins.get(key.1).cloned() else { return false };
         let Some(device) = self.devices.iter().find(|d| d.spec.uid == lane.spec.clock) else { return false };
         let (lane, rate, frames) = (lane.id, device.spec.rate, device.spec.buffer as usize);
@@ -977,7 +1002,8 @@ impl Engine {
                 return true;
             }
         }
-        if is_idle && is_settled && freeze.is_unknown() && channels == wanted.channels_out {
+        let is_wanted = is_idle && is_settled && freeze.is_unknown() && channels == wanted.channels_out;
+        if is_wanted && may_measure {
             let Some((fingerprint, _)) = self.fingerprint(key, wanted.id) else { return false };
             let stored = self.stored_filter(key, fingerprint, channels, rate);
             let state = self.home.plugin_state(&key.0, key.1);
@@ -1002,7 +1028,7 @@ impl Engine {
 
         let filter = plugin.filter();
         let Some(freeze) = &mut plugin.freeze else { return false };
-        let busy = freeze.measuring.is_some();
+        let busy = freeze.measuring.is_some() || is_wanted;
         let Some((_, handle)) = freeze.swap.as_mut().filter(|(id, _)| *id == lane) else { return busy };
         if freeze.in_flight {
             // What comes back is freed here: a filter, or the part of the plugin that processes audio.
@@ -1451,10 +1477,14 @@ mod tests {
 
         /// As a lane is started by a look at the plan.
         fn start_with_plugin(&mut self) {
+            self.start_with_plugin_as("A");
+        }
+
+        fn start_with_plugin_as(&mut self, name: &str) {
             let rate = self.devices.iter().find(|d| d.spec.uid == "X").unwrap().spec.rate;
             let wanted = PluginSpec { id: self.frozen, channels_in: 2, channels_out: 2 };
             let begin = Instant::now();
-            while let Err(reason) = self.load(&("A".into(), 0), &wanted, rate) {
+            while let Err(reason) = self.load(&(name.into(), 0), &wanted, rate) {
                 assert!(
                     reason == Reason::PluginLoading && begin.elapsed() < Duration::from_secs(20),
                     "{reason}"
@@ -1472,7 +1502,11 @@ mod tests {
                 remote_outputs: vec![],
                 margin_ms: 1.0,
             };
-            self.start_lane("A", spec).unwrap();
+            self.start_lane(name, spec).unwrap();
+        }
+
+        fn measures(&self) -> usize {
+            self.plugins.values().filter(|p| p.freeze.as_ref().is_some_and(|f| f.measuring.is_some())).count()
         }
     }
 
@@ -1590,6 +1624,79 @@ mod tests {
         engine.tend_until("the filter plays", |e| e.is_frozen() && e.plays_filter());
         assert_eq!(engine.filter_rate(), Some(48_000.0));
         assert_eq!(engine.lanes[0].stats.plugin_errors.load(Relaxed), 0);
+        std::fs::remove_dir_all(engine.home.path()).unwrap();
+    }
+
+    #[test]
+    fn only_one_plugin_is_measured_at_a_time() {
+        let mut engine = engine("turns");
+        engine.frozen = LOWPASS;
+        engine.add_device(X, "X");
+        let _x = engine.pump("X");
+        engine.start_with_plugin_as("A");
+        engine.start_with_plugin_as("B");
+        let b = ("B".to_string(), 0);
+        let begin = Instant::now();
+        while !["A", "B"]
+            .iter()
+            .all(|n| matches!(engine.plugins[&(n.to_string(), 0)].loading, Loading::Frozen { .. }))
+        {
+            assert!(begin.elapsed() < Duration::from_secs(30), "not both are measured");
+            engine.tend();
+            assert!(engine.measures() <= 1, "two helpers at the same time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Not while a window is open either, not even that of another lane.
+        engine.plugins.get_mut(&b).unwrap().opening = true;
+        engine.plugins.get_mut(&("A".into(), 0)).unwrap().freeze.as_mut().unwrap().forget();
+        assert!(!engine.may_measure());
+        engine.plugins.get_mut(&b).unwrap().opening = false;
+        engine.tend_until("the filters of all rates are known", |e| e.measures() == 0);
+        assert!(engine.may_measure());
+        std::fs::remove_dir_all(engine.home.path()).unwrap();
+    }
+
+    #[test]
+    fn a_measurement_ends_with_its_lane() {
+        let mut engine = engine("alone");
+        engine.frozen = LOWPASS;
+        engine.add_device(X, "X");
+        let _x = engine.pump("X");
+        engine.start_with_plugin();
+        engine.tend_until("it measures", |e| e.measures() == 1);
+        engine.stop_lane_of("A");
+        engine.tend();
+        assert_eq!(engine.measures(), 0, "nobody looks after the helper");
+        engine.start_with_plugin();
+        engine.tend_until("the filter plays", |e| e.is_frozen() && e.plays_filter());
+        std::fs::remove_dir_all(engine.home.path()).unwrap();
+    }
+
+    #[test]
+    fn a_window_that_opens_does_not_stop_the_lane() {
+        let mut engine = engine("opens");
+        engine.frozen = LOWPASS;
+        engine.add_device(X, "X");
+        let _x = engine.pump("X");
+        engine.start_with_plugin();
+        engine.tend_until("the filter plays alone", |e| e.is_frozen() && e.plays_filter());
+        let (key, ticket) = (("A".to_string(), 0), engine.plugin().ticket);
+        engine.plugins.get_mut(&key).unwrap().loading = Loading::Pending;
+        engine.open_plugin(&key, LOWPASS, ticket);
+        engine.plugins.get_mut(&key).unwrap().opening = true;
+        // Something happens before the plugin has settled, such as a device that is connected.
+        let wanted = PluginSpec { id: LOWPASS, channels_in: 2, channels_out: 2 };
+        assert_eq!(engine.load(&key, &wanted, 48_000.0), Ok(()));
+
+        // A filter for two channels does not stand in for a plugin that is to give out one.
+        engine.stop_lane_of("A");
+        engine.plugins.clear();
+        engine.start_with_plugin();
+        assert!(engine.is_frozen());
+        let wanted = PluginSpec { channels_out: 1, ..wanted };
+        let _ = engine.load(&key, &wanted, 48_000.0); // It may refuse, but it is asked.
+        assert!(!engine.is_frozen(), "the filter for two channels goes on");
         std::fs::remove_dir_all(engine.home.path()).unwrap();
     }
 

@@ -4,7 +4,7 @@ mod common;
 
 use assert_no_alloc::assert_no_alloc;
 use common::Random;
-use lowline::core::filter::{Convolver, Filter, Path};
+use lowline::core::filter::{Convolver, Filter, Path, checksum};
 use lowline::core::graph::Processor;
 use lowline::core::util::Planar;
 
@@ -94,9 +94,15 @@ fn a_file_is_complete_or_refused() {
     }
     assert_eq!(Filter::from_bytes(&[&bytes[..], &[0]].concat()), None);
     // Numbers that would lead to a huge allocation or to sound at full level.
-    let mut huge = bytes.clone();
+    let mut huge = bytes[..bytes.len() - 8].to_vec();
     huge[8 + 5 * 8 + 16..][..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    huge.extend(checksum(huge.iter().copied()).to_le_bytes());
     assert_eq!(Filter::from_bytes(&huge), None);
+    for place in 0..bytes.len() {
+        let mut damaged = bytes.clone();
+        damaged[place] ^= 0x40;
+        assert_eq!(Filter::from_bytes(&damaged), None, "byte {place} is damaged");
+    }
     let mut broken = filter;
     broken.paths[1].taps[0] = f32::NAN;
     assert_eq!(Filter::from_bytes(&broken.to_bytes()), None);
