@@ -153,7 +153,11 @@ listeners and settings begin anew. That is tested with simulated devices only. L
     At 16 frames and 48 kHz this takes 0.35 % of a performance core (measured alone), its longest block 6 of 333 us;
     at 192 kHz 11 of 83 us.
   - On a Scarlett 18i8 at 16 frames: a start with a known filter takes 0.2 s, 0.93 % CPU in all, 10 MB, and writes nothing.
-    After its window was open, some 240 MB stay with the program, which SoundID and the graphics do not give back.
+    After its window was open, 90 to 250 MB stay with the program. That is memory which SoundID does not give back: 105 MB
+    without any window, however often it is loaded, and about 5 MB more each time its window opens (measured 16 times). It is
+    not in use, so macOS compresses it (99 of 109 MB after an hour), and it is gone when Lowline starts again. Lowline's own
+    windows and views are all freed; with AULowpass 48 MB stay, however often it is opened. Apple's AUNBandEQ keeps some 20 MB more
+    each time, also without a window.
 - When it runs itself, SoundID Reference spreads its work over four threads of its own. With 16 frames that is 8.5 to 9 % of a performance core
   (measured on an M3 Pro). When the Mac is idle, macOS moves the same work to the slower efficiency cores, and the
   activity monitor shows 25 to 28 %, for the same number of instructions.

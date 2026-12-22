@@ -133,6 +133,9 @@ plugin. Switch the lanes on again to try once more.
 For everything else please open an [issue](https://github.com/hollarob/lowline/issues) with the output of
 `lowline check`.
 
+**It takes more memory after a plugin window was open.** Some plugins do not give back all they used. It is not in use any more,
+so macOS compresses it, and it is gone when Lowline starts again.
+
 ## Update and remove
 
     brew upgrade --cask lowline

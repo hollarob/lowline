@@ -62,7 +62,7 @@ pub fn window(plugin: &Instance, resize: bool) -> bool {
     autoreleasepool(|_| {
         let (window, view) = (weak_window.load().unwrap(), weak_view.load().unwrap());
         assert!(window.isVisible());
-        fits(&window, &view);
+        settles(&window, &view);
         // A view needs its controller as long as it is shown.
         let controller = fake::CONTROLLER.with(|c| c.borrow().as_ref().map(|c| c.load().is_some()));
         assert_ne!(controller, Some(false), "the view has lost its controller");
@@ -72,12 +72,17 @@ pub fn window(plugin: &Instance, resize: bool) -> bool {
         // As the user does it.
         let small = window.contentRectForFrameRect(window.frame()).size;
         window.setContentSize(NSSize::new(small.width + 100.0, small.height + 50.0));
-        run_loop(0.1);
-        fits_or_is_smaller(&window, &view);
+        // Views of a fixed size stay as they are when the window grows.
+        if window.styleMask().contains(NSWindowStyleMask::Resizable) {
+            settles(&window, &view);
+        } else {
+            run_loop(0.1);
+        }
         // As the plugin does it.
         view.setFrameSize(NSSize::new(small.width + 40.0, small.height + 30.0));
-        run_loop(0.1);
-        fits(&window, &view);
+        settles(&window, &view);
+        let wanted = NSSize::new(small.width + 40.0, small.height + 30.0);
+        assert_eq!(view.frame().size, wanted, "the window has changed the view instead of following it");
     });
     // The close button, then what the engine does when it hears of it.
     autoreleasepool(|_| weak_window.load().unwrap().performClose(None));
@@ -134,15 +139,20 @@ pub fn view_goes_first(open: impl Fn() -> Instance) {
     assert!(is_freed(), "the plugin is never freed");
 }
 
-fn fits(window: &NSWindow, view: &NSView) {
-    let (view, content) = (view.frame().size, window.contentRectForFrameRect(window.frame()).size);
-    let same = (view.width - content.width).abs() <= 1.0 && (view.height - content.height).abs() <= 1.0;
-    assert!(same, "the view has {view:?}, the window {content:?}");
+/// The window follows the view a moment later, on a slow Mac more than one. Then it must stay like that.
+fn settles(window: &NSWindow, view: &NSView) {
+    for _ in 0..50 {
+        run_loop(0.1);
+        if fits(window, view) {
+            break;
+        }
+    }
+    run_loop(0.1);
+    let content = window.contentRectForFrameRect(window.frame()).size;
+    assert!(fits(window, view), "the view has {:?}, the window {content:?}", view.frame().size);
 }
 
-/// Views of a fixed size stay as they are when the window grows.
-fn fits_or_is_smaller(window: &NSWindow, view: &NSView) {
-    if window.styleMask().contains(NSWindowStyleMask::Resizable) {
-        fits(window, view);
-    }
+fn fits(window: &NSWindow, view: &NSView) -> bool {
+    let (view, content) = (view.frame().size, window.contentRectForFrameRect(window.frame()).size);
+    (view.width - content.width).abs() <= 1.0 && (view.height - content.height).abs() <= 1.0
 }
