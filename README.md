@@ -78,7 +78,12 @@ files in the folder `plugins` as well.
 
     cargo test                                             # simulated devices, Apple's effects, no hardware needed
     cargo test --release --test plugin -- --ignored        # needs SoundID Reference and a saved state
-    cargo test --release --test device -- --ignored        # needs BlackHole 2ch, not in use
+    LOWLINE_LOOP="My Interface,1,11" cargo test --release --test device -- --ignored
+    LOWLINE_DEVICE="My Interface" cargo test --release --test tray -- --ignored
+
+The last two use real hardware. For `device`, the interface must loop its outputs 1 and 2 back to two inputs, here 11
+and 12; it plays quiet test sounds and changes the sample rate for a moment. `tray` runs the real program and clicks
+through its menu. The heads of the files in `tests` tell more.
 
 ## Licence
 

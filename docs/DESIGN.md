@@ -12,18 +12,30 @@ Target: macOS 14.2 or later, Apple Silicon, Rust stable. Not for the App Store.
 
 - Scarlett 18i8 USB, 48 kHz: 20 inputs, 8 outputs, buffer 15 to 4096 frames. Fixed driver delay
   in + out = 176 frames (3.7 ms). In-to-out = (176 + 2 x buffer) / rate: 16 frames 4.3 ms, 32 frames 5.0 ms.
-  This is calculated from what the driver reports. See `spikes/device_latency.c`.
+  This is what the driver reports. Measured from output 1 to input 11 with Lowline between them (`tests/device.rs`),
+  the digital way takes 139 to 146 frames = 2.9 to 3.0 ms at 16 frames. The rest are the converters, which the loopback
+  leaves out. It differs by up to 12 frames from one start of the device to the next.
+- The Scarlett sometimes moves its inputs against its outputs by one sample in the first 1.3 s after a start (6 of 10
+  starts), also with a plain C program. Lowline neither causes nor hides it.
+- A stopped device keeps its ring buffer (250 ms at the Scarlett) and plays an old block from it if it is stopped right
+  after a fade. So a stream goes on with silence until the ring is full of it, and only then stops.
+- `F_FULLFSYNC` on a busy disk takes up to seconds. Nothing that audio waits for may use it.
 - SoundID Reference AU (`aufx`/`PSTj`/`SoWp`, AUv2, JUCE, v5.13.2, arm64), hosted in process: 13 to 23 us per
   block of 16 frames on average, 200 us at most (deadline 333 us) on a real-time thread, no deadline missed.
   It loads in 0.2 to 1.8 s. Its state (`ClassInfo`) is 2 to 3 MB and works at once, also when it is set before
-  the plugin is initialised. See `spikes/au_bench.c` and `tests/plugin.rs`.
+  the plugin is initialised. See `tests/plugin.rs`.
+- After loading, SoundID goes on with its work in the main event loop and holds up its own processing meanwhile. When a
+  lane started at once, every start of the menu bar program had a gap of 1.4 to 1.8 ms. A pause of 300 ms with a
+  running event loop removes it (0 of 24 starts). Processing silence beforehand does not help, and neither does a pause
+  without the event loop.
 - SoundID at 44.1 and 96 kHz: a new instance starts with a rough filter (38 to 48 dB below the signal off) and has the
   exact one 0.02 s after the first sound. It delays by 0 to 1 frames and reports 0 to 2. Each load leaves about 45 KB in
   500 blocks behind, of 48 MB; Apple's effects leave nothing, so this is the plugin.
 - Rendering with Apple's effects allocates no memory, neither in our code nor in theirs (`tests/effects.rs`).
 - Loading a state makes SoundID write to its own shared files (settings, target presets), in every host.
   Sometimes it then reads a half-written file ("parse error" in its log), and in a few of these cases the new instance
-  sounds wrong for good (18 dB below the signal off). Neither the plugin nor Lowline reports that. Open.
+  sounds wrong for good (18 dB below the signal off). Neither the plugin nor Lowline reports that. Seen in 2 of 18
+  loads while other programs used SoundID as well, and in 0 of 50 with Lowline alone. Open.
 
 ## Signal model
 
@@ -73,7 +85,8 @@ nodes that have faded out go back through another one and are dropped on the con
 whole graph, this leaves all other lanes untouched, including their plugins and resamplers. A changed lane first fades
 out and comes back, then the new one starts, because both use the same plugin. Fades take 5 ms.
 
-Counters written by the callback (atomics): blocks, overloads (from `kAudioDeviceProcessorOverload` and from own timing),
+Counters written by the callback (atomics): blocks, overloads (from `kAudioDeviceProcessorOverload`), late callbacks (own
+timing; the menu counts what both report once),
 ring under- and overruns, longest and average load.
 
 ## Devices that come and go
@@ -97,7 +110,7 @@ still called. Lowline runs all the time, so it tells CoreAudio that the Mac may 
 - State is read from and written to `~/Library/Application Support/Lowline/plugins/<lane>-<slot>.plist`
   (property list of `kAudioUnitProperty_ClassInfo`): on closing the window, on quit, and at most once a minute if it
   changed, always only while the window is open. Nothing else changes the settings, and reading 3 MB of state every
-  minute would be waste. A state that the plugin does not accept makes the lane fail and is never overwritten. Write to a temporary file, then rename. The previous version is kept once.
+  minute would be waste. What could not be written is tried again every minute. A state that the plugin does not accept makes the lane fail and is never overwritten. Write to a temporary file, then rename. The previous version is kept once.
 - The window comes from `kAudioUnitProperty_CocoaUI` or `kAudioUnitProperty_RequestViewController`; without one, the generic Apple view. It opens on request only.
 - A plugin only gets a state that names it as its owner, and only channels that it lists, if it has a list: not
   every plugin refuses others by itself.
@@ -108,6 +121,7 @@ still called. Lowline runs all the time, so it tells CoreAudio that the Mac may 
 - If a plugin is missing or fails, the lane is **silent**, not bypassed: the unprocessed signal can be much louder.
   "Bypass" is a deliberate action in the menu.
 - Lanes that are off have no plugins loaded.
+- A plugin whose content does not follow the size of its view gets a window of a fixed size.
 - A plugin crash ends the process. launchd starts it again. After three crashes within two minutes the lanes start
   switched off, and the menu says so.
 
@@ -142,7 +156,8 @@ only `enabled`, `bypass` and `buffer`, without destroying comments (`toml_edit`)
 
 Channels count from 1. An output takes the lane channel with its own place in the list, or the one in `from`. `buffer`
 and `sample_rate` are set once per connection and only for devices of enabled lanes; a device that refuses is used as it
-is. `LOWLINE_HOME` replaces the folder.
+is. After a change of the rate from outside the buffer is set again, because macOS changes it too. `LOWLINE_HOME`
+replaces the folder.
 
 ## Tray
 
