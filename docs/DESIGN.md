@@ -63,11 +63,13 @@ Target: macOS 14.2 or later, Apple Silicon, Rust stable. Not for the App Store.
   the writer sends them along with the audio. So the reader knows what the writer's clock has produced at any
   moment, and controls the true delay.
 - Target delay = one block of the writer + one block of the reader + half the filter + a margin for late callbacks
-  (`margin_ms` of the lane, default 1 ms). After an underrun the margin grows by half, up to 8 ms.
+  (`margin_ms` of the lane, default 1 ms). After an underrun the margin grows by half, to 0.25 ms at least and 8 ms
+  at most.
 - When a device stops, or the ring was full, frames are missing between two blocks. The reader sees it in the times that
   the writer sends along, and after an interruption plays nothing from before the gap. If the writer was only late,
-  nothing is missing, and the frames that wait in the ring are played. It begins again only with
-  what the writer has really written, so that one stop counts as one underrun.
+  nothing is missing, and the frames that wait in the ring are played. It begins again only with what the writer has
+  really written, so that one stop counts as one underrun. A pause of the reader is one underrun as well, however many
+  blocks were dropped; if it leaves the delay 50 ms too long (less with small blocks), the reader starts over.
 - Resampler: rubato, asynchronous sinc (Blackman-Harris, 48 to 96 taps, delay 0.3 to 0.7 ms). It does not allocate
   while running, ramps its ratio and adds no more delay than half its filter. The filter is centred on the lower
   Nyquist frequency: up to 20 kHz everything passes and nothing folds back (19 kHz at 44.1 kHz, to keep it short).
@@ -87,7 +89,7 @@ out and comes back, then the new one starts, because both use the same plugin. F
 
 Counters written by the callback (atomics): blocks, overloads (from `kAudioDeviceProcessorOverload`), late callbacks (own
 timing; the menu counts what both report once),
-ring under- and overruns, longest and average load.
+ring underruns, blocks too large for the ring's writer (overruns), longest and average load.
 
 ## Devices that come and go
 

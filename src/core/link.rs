@@ -15,15 +15,15 @@ use rubato::{
     Adjustable, Async, FixedAsync, Resampler, Resizable, SincInterpolationParameters, WindowFunction,
 };
 use std::sync::Arc;
-use std::sync::atomic::{
-    AtomicBool,
-    Ordering::{Relaxed, Release},
-};
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Largest correction of the resampling ratio, 0.1 %. Clocks differ by about a tenth of that.
 pub const MAX_CORRECTION: f64 = 1e-3;
 /// The margin grows after an underrun, up to this.
 const MAX_MARGIN_SECONDS: f64 = 0.008;
+/// What the ring holds beyond twice the largest delay, for blocks that arrive while the reader pauses.
+/// A delay that is too long by this much is given up, so the reader never goes on after a full ring.
+const SPARE_SECONDS: f64 = 0.05;
 /// The control loop: natural frequency in rad/s, critically damped.
 const LOOP_OMEGA: f64 = 0.3;
 const ERROR_SMOOTHING_SECONDS: f64 = 0.5;
@@ -100,7 +100,6 @@ pub struct Writer {
     channels: usize,
     position: u64,
     scratch: Vec<f32>,
-    reading: Arc<AtomicBool>,
     stats: Arc<LaneStats>,
 }
 
@@ -134,7 +133,6 @@ pub struct Reader {
     scratch: Vec<f32>,
     out: Planar,
     out_packed: Vec<f32>,
-    reading: Arc<AtomicBool>,
     stats: Arc<LaneStats>,
 }
 
@@ -178,13 +176,11 @@ pub fn link(
         FixedAsync::Output,
     )
     .map_err(|e| format!("resampler: {e}"))?;
-    // Room for the largest delay, plus blocks that arrive while the reader pauses.
-    let capacity = (2.0 * target_delay(writer, reader, margin.max(MAX_MARGIN_SECONDS)) + 0.05 * writer.rate)
-        .ceil() as usize;
+    let largest_delay = target_delay(writer, reader, margin.max(MAX_MARGIN_SECONDS));
+    let capacity = (2.0 * largest_delay + SPARE_SECONDS * writer.rate).ceil() as usize;
     let (data_in, data_out) = RingBuffer::new(capacity * channels);
     let (stamps_in, stamps_out) = RingBuffer::new(capacity / writer.frames.max(1) + 8);
     let max_input = resampler.input_frames_max();
-    let reading = Arc::new(AtomicBool::new(false));
     Ok((
         Writer {
             data: data_in,
@@ -192,7 +188,6 @@ pub fn link(
             channels,
             position: 0,
             scratch: vec![0.0; writer.frames * channels],
-            reading: reading.clone(),
             stats: stats.clone(),
         },
         Reader {
@@ -220,7 +215,6 @@ pub fn link(
             scratch: vec![0.0; max_input * channels],
             out: Planar::new(channels, reader.frames),
             out_packed: vec![0.0; reader.frames * channels],
-            reading,
             stats,
         },
     ))
@@ -240,12 +234,11 @@ impl Writer {
         for channel in 0..channels {
             fill(channel, block.iter_mut().skip(channel).step_by(channels));
         }
+        // A full ring means that nobody reads. The reader counts that as one underrun when it returns, and
+        // it waits for a fresh stamp if there is no room for this one.
         if self.data.push_entire_slice(block).is_ok() {
             self.position += frames as u64;
-        } else if self.reading.load(Relaxed) {
-            self.stats.overruns.fetch_add(1, Relaxed);
         }
-        // A full stamp ring means that nobody reads; the reader waits for a fresh stamp then.
         let _ = self.stamps.push(Stamp { position: self.position, frames, tick });
     }
 }
@@ -258,7 +251,6 @@ impl Reader {
     /// From now on faults are expected and not counted.
     pub fn close(&mut self) {
         self.closing = true;
-        self.reading.store(false, Release);
     }
 
     pub fn is_running(&self) -> bool {
@@ -331,7 +323,6 @@ impl Reader {
         self.fade.restart();
         self.filling = (2.0 * self.half * self.reader.rate / self.writer.rate).ceil() as usize;
         self.running = true;
-        self.reading.store(!self.closing, Release);
         self.resampler.set_resample_ratio(self.ratio(), false).is_ok()
     }
 
@@ -354,7 +345,8 @@ impl Reader {
     fn steer(&mut self, written: f64, frames: usize) -> bool {
         let seconds = frames as f64 / self.reader.rate;
         let error = written - self.position - self.target();
-        if error > self.target() + 2.0 * self.writer.frames as f64 {
+        let limit = self.target() + 2.0 * self.writer.frames as f64;
+        if error > limit.min(SPARE_SECONDS * self.writer.rate) {
             return false;
         }
         self.error += (error - self.error) * (seconds / ERROR_SMOOTHING_SECONDS).min(1.0);
@@ -425,7 +417,6 @@ impl Reader {
     fn interrupt(&mut self, frames: usize) {
         if self.running {
             self.running = false;
-            self.reading.store(false, Release);
             if !self.closing {
                 self.stats.underruns.fetch_add(1, Relaxed);
                 self.margin = (self.margin * 1.5).clamp(self.margin, MAX_MARGIN_SECONDS.max(self.margin));

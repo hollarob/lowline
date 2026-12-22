@@ -294,23 +294,24 @@ fn a_late_writer_costs_no_more_than_the_restart() {
 /// The ring keeps the sound for a while and then drops blocks. Nothing from then may be played.
 #[test]
 fn a_reader_that_stops_hears_nothing_old() {
-    for length in [0.03, 0.07, 0.1, 0.13, 2.0] {
-        for (frames, seed) in BLOCKS.into_iter().flat_map(|b| (0..5).map(move |seed| (b, seed))) {
+    let large = [(2048, 64), (2048, 2048), (4096, 512), (8192, 8192)];
+    for length in [0.03, 0.07, 0.1, 0.13, 0.3, 0.5, 2.0] {
+        for (frames, seed) in BLOCKS.into_iter().chain(large).flat_map(|b| (0..5).map(move |seed| (b, seed)))
+        {
             let from = 3.0 + seed as f64 * 0.00137;
             let heard = interrupted(frames, Fault::ReaderStops(from, from + length), 6.0 + length, seed);
             let name = format!("{frames:?}, {length} s, seed {seed}");
-            let underruns = heard.stats.underruns.load(Relaxed);
-            assert!(underruns <= 1, "{name}: {underruns} underruns");
-            if underruns == 1 {
-                // In the first block the last sample from before the stop decays.
-                let old = heard.too_old(from + length + (frames.1 + 64) as f64 / 48_000.0..f64::MAX);
-                assert!(old < 0.0005, "{name}: {old} s too old");
-            }
-            let late = heard.samples.iter().filter(|(t, ..)| *t > from + length + 0.2);
-            assert!(
-                late.count() > 0 && heard.dropout(from + length + 0.2..f64::MAX) == 0.0,
-                "{name}: silent"
-            );
+            assert!(heard.stats.faults() <= 1, "{name}: {} faults", heard.stats.faults());
+            // In the first block the last sample from before the stop decays.
+            let old = heard.too_old(from + length + (frames.1 + 64) as f64 / 48_000.0..f64::MAX);
+            // After a pause of less than 50 ms the reader may go on, and the loop takes the delay back. The
+            // simulated device leaves out whole blocks.
+            let block = frames.1 as f64 / 48_000.0;
+            let limit = if (length / block).floor() * block < 0.05 { 0.05 } else { 0.0 };
+            assert!(old < limit + 0.0005, "{name}: {old} s too old");
+            let settled = from + length + 0.2 + 3.0 * (frames.0 + frames.1) as f64 / 48_000.0;
+            let late = heard.samples.iter().filter(|(t, ..)| *t > settled);
+            assert!(late.count() > 0 && heard.dropout(settled..f64::MAX) == 0.0, "{name}: silent");
         }
     }
 }
