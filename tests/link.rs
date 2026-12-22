@@ -327,3 +327,17 @@ fn a_late_first_start_hears_nothing_old() {
         }
     }
 }
+
+/// After a short pause of the reader the loop shortens the delay at its limit for half a minute. It
+/// must not run past the target then, which would be a second dropout.
+#[test]
+fn the_loop_does_not_overshoot_after_a_pause() {
+    for (frames, length) in [((512, 32), 0.03), ((512, 512), 0.03), ((16, 256), 0.004), ((128, 128), 0.004)] {
+        for seed in 0..5 {
+            let heard = interrupted(frames, Fault::ReaderStops(3.0, 3.0 + length), 45.0, seed);
+            assert_eq!(heard.stats.faults(), 0, "{frames:?}, seed {seed}");
+            let old = heard.too_old(44.0..45.0);
+            assert!(old.abs() < 0.0005, "{frames:?}, seed {seed}: {old} s too old");
+        }
+    }
+}

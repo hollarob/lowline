@@ -356,9 +356,12 @@ impl Reader {
         }
         self.error += (error - self.error) * (seconds / ERROR_SMOOTHING_SECONDS).min(1.0);
         let integral = self.integral + self.error * LOOP_OMEGA * LOOP_OMEGA / self.writer.rate * seconds;
-        self.integral = integral.clamp(-MAX_CORRECTION, MAX_CORRECTION);
-        let proportional = self.error * 2.0 * LOOP_OMEGA / self.writer.rate;
-        self.correction = (proportional + self.integral).clamp(-MAX_CORRECTION, MAX_CORRECTION);
+        let wanted = self.error * 2.0 * LOOP_OMEGA / self.writer.rate + integral;
+        self.correction = wanted.clamp(-MAX_CORRECTION, MAX_CORRECTION);
+        // At the limit the integral would grow for as long as the delay is off, and then overshoot.
+        if self.correction == wanted {
+            self.integral = integral;
+        }
         true
     }
 
